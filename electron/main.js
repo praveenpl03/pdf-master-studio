@@ -100,7 +100,7 @@ function startLocalAiServer() {
     '--host', '127.0.0.1',
     '--port', '9931',
     '--ctx-size', '8192',
-    '--cors-origins', app.isPackaged ? 'app://app' : 'http://localhost:4200',
+    '--cors-origins','app://app' 
   ], {
     cwd: path.dirname(serverPath),
     windowsHide: true,
