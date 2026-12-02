@@ -1,17 +1,17 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 
-import { Privacy } from './privacy';
+import { PrivacyModalComponent } from './privacy';
 
-describe('Privacy', () => {
-  let component: Privacy;
-  let fixture: ComponentFixture<Privacy>;
+describe('PrivacyModalComponent', () => {
+  let component: PrivacyModalComponent;
+  let fixture: ComponentFixture<PrivacyModalComponent>;
 
   beforeEach(async () => {
     await TestBed.configureTestingModule({
-      imports: [Privacy],
+      imports: [PrivacyModalComponent],
     }).compileComponents();
 
-    fixture = TestBed.createComponent(Privacy);
+    fixture = TestBed.createComponent(PrivacyModalComponent);
     component = fixture.componentInstance;
     await fixture.whenStable();
   });

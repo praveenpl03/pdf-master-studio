@@ -524,13 +524,13 @@
 }
   </section>
 
-  @if (pages.length) {
+  @if (pages.length || toolboxOnly) {
   <aside class="right-panel">
     @if (toolboxOnly) {
       @if (!externalLanguagePicker) {
         <app-language-picker [labels]="menuLabels" [activeLanguage]="uiLanguage" (translationsReady)="applyMenuTranslations($event)"></app-language-picker>
       }
-      <section class="layered-quick-tools" aria-label="Quick PDF tools">
+      @if (pages.length) { <section class="layered-quick-tools" aria-label="Quick PDF tools">
         <button type="button" (click)="run('insertBlankPage')" [disabled]="busy"><i class="fa-regular fa-file"></i><span>Blank</span></button>
         <label class="layered-merge-tool"><i class="fa-solid fa-object-group"></i><span>Merge PDFs</span><input type="file" accept="application/pdf" multiple (change)="addMergeFiles($event)" /></label>
         <button type="button" (click)="run('addText')" [disabled]="busy"><i class="fa-solid fa-font"></i><span>Text</span></button>
@@ -543,7 +543,7 @@
         <button type="button" (click)="run('addSquare')" [disabled]="busy"><i class="fa-solid fa-square"></i><span>Square</span></button>
         <button type="button" (click)="run('addEllipse')" [disabled]="busy"><i class="fa-regular fa-circle"></i><span>Circle</span></button>
         <button type="button" (click)="run('addLine')" [disabled]="busy"><i class="fa-solid fa-minus"></i><span>Line</span></button>
-      </section>
+      </section> }
     }
     <section class="services-menu" aria-label="PDF services">
       <div class="services-head">
@@ -592,12 +592,12 @@
 
 
     <div class="status-bar" [class.loading]="busy">{{ status }}</div>
-    <div class="side-quick-actions">
+    @if (pages.length) { <div class="side-quick-actions">
       <button type="button" title="Undo" (click)="toolboxOnly ? run('undo') : undo()" [disabled]="busy || !(toolboxOnly ? layeredCanUndo : canUndo)"><i class="fa-solid fa-rotate-left"></i><span>Undo</span></button>
       <button type="button" title="Redo" (click)="toolboxOnly ? run('redo') : redo()" [disabled]="busy || !(toolboxOnly ? layeredCanRedo : canRedo)"><i class="fa-solid fa-rotate-right"></i><span>Redo</span></button>
       <button type="button" title="Compress PDF" (click)="run('compressedPdf')" [disabled]="busy"><i class="fa-solid fa-compress"></i><span>Compress</span></button>
       <button type="button" title="Generate PDF" (click)="run('downloadPdf', true)" [disabled]="busy"><i class="fa-solid fa-file-pdf"></i><span>Generate PDF</span></button>
-    </div>
+    </div> }
 
   </aside>
   }

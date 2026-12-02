@@ -82,6 +82,15 @@ export class Mainscreen implements AfterViewInit, OnDestroy {
   @Input() beforeToolAction?: () => Promise<{ bytes?: Uint8Array; pageNumber: number; selectedPageNumbers: number[] } | undefined>;
   @Output() layeredDocumentChanged = new EventEmitter<{ bytes: Uint8Array; fileName: string; pageNumber: number; selectedPageNumbers: number[] }>();
   @Output() layeredVisualToolRequested = new EventEmitter<string>();
+  @Output() layeredImageExportRequested = new EventEmitter<{
+    action: 'downloadPng' | 'downloadJpeg' | 'downloadSelectedImagesZip' | 'downloadAllImagesZip';
+    type: 'image/png' | 'image/jpeg'; scale: number; quality: number; pageNumber: number; selectedPages: number[];
+  }>();
+  @Output() layeredTaskStateChanged = new EventEmitter<string>();
+  @Output() layeredBookletRequested = new EventEmitter<void>();
+  @Output() layeredExportRequested = new EventEmitter<'optimize' | 'letterFit' | 'exportHtml' | 'visualRebuild'>();
+  @Output() layeredDuplicateRequested = new EventEmitter<void>();
+  @Output() layeredRotateRequested = new EventEmitter<number>();
   @Output() layeredHistoryRequested = new EventEmitter<'undo' | 'redo'>();
 
   @ViewChild('aboutModal') aboutModal!: AboutModalComponent;
@@ -688,6 +697,15 @@ private activeRenderTask?: { cancel: () => void };
 
   async run(action: string, optionsConfirmed = false): Promise<void> {
     const preserveLayeredTextSource = this.toolboxOnly && ['exportDocx', 'exportHtml', 'exportDoc', 'exportExcel', 'exportText'].includes(action);
+    // The layered route already owns editable text, image, and shape layers.
+    // Most toolbox actions only download a result or inspect the current file;
+    // re-importing their temporary PDF would flatten those layers into pixels.
+    const layeredDocumentMutationActions = new Set([
+      'insertBlankPage', 'merge', 'deleteSelected', 'duplicateSelected', 'moveFirst', 'moveLast',
+      'reversePages', 'oddEven', 'evenOdd', 'rotateLeft', 'rotateRight', 'rotate180',
+      'keepSelected', 'removeBlank', 'reset', 'booklet', 'reconstructHtml', 'stampPage',
+      'watermarkAll', 'pageNumbers', 'clearPageEdits', 'clearAllEdits',
+    ]);
     if (this.toolboxOnly && (action === 'undo' || action === 'redo')) {
       this.layeredHistoryRequested.emit(action);
       return;
@@ -697,6 +715,35 @@ private activeRenderTask?: { cancel: () => void };
       return;
     }
     if (!optionsConfirmed && this.openToolOptions(action)) return;
+    if (this.toolboxOnly && ['optimize', 'letterFit', 'exportHtml', 'visualRebuild'].includes(action)) {
+      this.layeredExportRequested.emit(action as 'optimize' | 'letterFit' | 'exportHtml' | 'visualRebuild');
+      return;
+    }
+    if (this.toolboxOnly && action === 'duplicateSelected') {
+      this.layeredDuplicateRequested.emit();
+      return;
+    }
+    if (this.toolboxOnly && ['rotateLeft', 'rotateRight', 'rotate180'].includes(action)) {
+      this.layeredRotateRequested.emit(action === 'rotateLeft' ? -90 : action === 'rotateRight' ? 90 : 180);
+      return;
+    }
+    if (this.toolboxOnly && action === 'booklet') {
+      this.layeredBookletRequested.emit();
+      return;
+    }
+    if (this.toolboxOnly && ['downloadPng', 'downloadJpeg', 'downloadSelectedImagesZip', 'downloadAllImagesZip'].includes(action)) {
+      const imageAction = action as 'downloadPng' | 'downloadJpeg' | 'downloadSelectedImagesZip' | 'downloadAllImagesZip';
+      this.layeredImageExportRequested.emit({
+        action: imageAction,
+        type: action === 'downloadJpeg' ? 'image/jpeg' : 'image/png',
+        scale: this.effectiveImageExportScale(),
+        quality: this.effectiveJpegQuality(),
+        pageNumber: Math.max(1, this.pages.findIndex(page => page.id === this.activePageId) + 1),
+        selectedPages: this.selectedPages.map(page => this.pages.indexOf(page) + 1).filter(page => page > 0),
+      });
+      return;
+    }
+    if (this.toolboxOnly) this.layeredTaskStateChanged.emit(this.busyMessageFor(action));
     try {
       let docxSourceBytes: Uint8Array | undefined;
       let htmlSourceBytes: Uint8Array | undefined;
@@ -754,7 +801,7 @@ private activeRenderTask?: { cancel: () => void };
         case 'downloadSelected': await this.downloadSelectedSeparately(); break;
         case 'downloadSelectedImagesZip': await this.downloadImagesZip(this.selectedPages, 'selected-page-images.zip'); break;
         case 'downloadAllImagesZip': await this.downloadImagesZip(this.pages, 'all-page-images.zip'); break;
-        case 'booklet': this.bookletOrder(); break;
+        case 'booklet': await this.bookletOrder(); break;
         case 'a4Fit': await this.downloadFittedPdf(595.28, 841.89, 'a4-fit.pdf'); break;
         case 'letterFit': await this.downloadFittedPdf(612, 792, 'letter-fit.pdf'); break;
         case 'downloadFlattened': await this.downloadPdf(true, 'flattened.pdf'); break;
@@ -791,7 +838,8 @@ private activeRenderTask?: { cancel: () => void };
     } catch (error) {
       this.status = error instanceof Error ? error.message : 'Operation failed.';
     } finally {
-      if (this.toolboxOnly && this.currentBytes.length && !preserveLayeredTextSource) {
+      if (this.toolboxOnly) this.layeredTaskStateChanged.emit('');
+      if (this.toolboxOnly && this.currentBytes.length && layeredDocumentMutationActions.has(action)) {
         try { await this.emitLayeredDocument(); }
         catch (error) { this.status = error instanceof Error ? error.message : 'Could not refresh the layered view.'; }
       }
@@ -2212,16 +2260,52 @@ markHtmlTextEdit(
     const context = canvas.getContext('2d', { willReadFrequently: true });
     if (!context) return items;
     return items.map((item) => {
-     // const backgroundColor = this.sampleCanvasColor(context, item, scale);
-
+      // Read the ink from the clean PDF render before the editable HTML layer
+      // replaces it. This preserves colored text and the source font color.
+      const sampledColor = this.sampleRenderedTextColor(context, item, scale);
+      const color = item.textDecoration === 'underline' ? (item.color ?? '#0000ee') : sampledColor;
       return {
         ...item,
-        color: item.color ?? '#111111',
-        originalColor: item.color ?? '#111111',
+        color,
+        originalColor: color,
         backgroundColor:'transparent',
         textAlign: 'left',
       };
     });
+  }
+
+  private sampleRenderedTextColor(
+    context: CanvasRenderingContext2D,
+    item: Pick<HtmlTextItem, 'x' | 'y' | 'width' | 'height'>,
+    scale: number,
+  ): string {
+    const canvas = context.canvas;
+    const left = Math.max(0, Math.floor((item.x - 1) * scale));
+    const top = Math.max(0, Math.floor((item.y - 1) * scale));
+    const right = Math.min(canvas.width, Math.ceil((item.x + item.width + 1) * scale));
+    const bottom = Math.min(canvas.height, Math.ceil((item.y + item.height + 1) * scale));
+    if (right <= left || bottom <= top) return '#111111';
+
+    const pixels = context.getImageData(left, top, right - left, bottom - top).data;
+    const colorCounts = new Map<number, number>();
+    for (let index = 0; index < pixels.length; index += 4) {
+      const red = pixels[index];
+      const green = pixels[index + 1];
+      const blue = pixels[index + 2];
+      if (pixels[index + 3] < 128 || (red > 244 && green > 244 && blue > 244)) continue;
+      if ((red * 0.299 + green * 0.587 + blue * 0.114) > 232) continue;
+      const key = (Math.round(red / 16) << 8) | (Math.round(green / 16) << 4) | Math.round(blue / 16);
+      colorCounts.set(key, (colorCounts.get(key) ?? 0) + 1);
+    }
+
+    let mostCommon = 0;
+    let count = 0;
+    for (const [key, amount] of colorCounts) {
+      if (amount > count) { mostCommon = key; count = amount; }
+    }
+    if (!count) return '#111111';
+    const hex = (value: number) => Math.min(255, value * 16).toString(16).padStart(2, '0');
+    return `#${hex((mostCommon >> 8) & 15)}${hex((mostCommon >> 4) & 15)}${hex(mostCommon & 15)}`;
   }
 
   private isColoredText(color?: string): boolean {
@@ -2419,7 +2503,7 @@ private async loadBytes(bytes: Uint8Array, name: string): Promise<void> {
     // to guarantee font parameters exist before conversion begins
     await this.fontService.loadFontsFromAssets().toPromise();
   } catch (fontError) {
-    console.warn('Typography asset synchronization delayed. Falling back to native system metrics.', fontError);
+    if (!this.toolboxOnly) console.warn('Typography asset synchronization delayed. Falling back to native system metrics.', fontError);
   }
 
 this.pdfFonts = await this.pdfFontDictionary.extract(bytes);
@@ -2429,6 +2513,10 @@ if (documentEpoch !== this.pdfDocumentEpoch) return;
 this.pdfFontDictionary.compileGlobalDocumentFontHeaderStyle(this.pdfFonts);
   const pdf = await this.openPdfJsDocument(bytes);
 if (documentEpoch !== this.pdfDocumentEpoch) return;
+  // Reuse the document used to read page dimensions for reconstruction and
+  // active-page renders. Opening another full PDF.js worker per route can
+  // multiply memory use sharply for large PDFs.
+  this.pdfDocumentCache = pdf;
 //console.log('PDF loaded:', pdf);
   this.pages = [];
   this.sourcePageCount = pdf.numPages;
@@ -2471,6 +2559,7 @@ private async reconstructAllHtmlPages(): Promise<number> {
 
 
   const allItems: HtmlTextItem[] = [];
+  const pdf = await this.getPdfDocument();
 
 
   // extract once for whole PDF
@@ -2493,7 +2582,7 @@ private async reconstructAllHtmlPages(): Promise<number> {
       );
 
 
-    const htmlItems =
+    let htmlItems =
       this.textConverter.htmlItemsFromMuPdf(
 
         pageFonts,
@@ -2501,6 +2590,24 @@ private async reconstructAllHtmlPages(): Promise<number> {
         pageItem.id
 
       );
+
+    if (htmlItems.some(item => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(item.text))) {
+      const pageNumber = pageItem.sourceIndex + 1;
+      const pdfJsPage = await pdf.getPage(pageNumber);
+      const viewport = pdfJsPage.getViewport({ scale: 1, rotation: pageItem.rotation });
+      const content = await pdfJsPage.getTextContent();
+      let pdfJsRuns = this.textConverter.rawItemsFromTextContent(content, viewport, pageItem.id);
+      try {
+        const legacyRuns = await this.getLegacyPdfJsTextRuns(pageNumber, pageItem.id, pageItem.rotation);
+        if (legacyRuns.some(run => run.text.trim() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(run.text))) {
+          pdfJsRuns = legacyRuns;
+          if (!this.toolboxOnly) console.info(`[Main screen] Using legacy PDF.js text extraction for page ${pageNumber}.`);
+        }
+      } catch (error) {
+        if (!this.toolboxOnly) console.warn(`[Main screen] Could not run the legacy PDF.js text fallback on page ${pageNumber}.`, error);
+      }
+      htmlItems = this.repairCorruptedHtmlText(htmlItems, pdfJsRuns);
+    }
 
 
 
@@ -2518,10 +2625,9 @@ private async reconstructAllHtmlPages(): Promise<number> {
 
 
 
-  console.log(
-    "HTML layer:",
-    this.htmlTextItems
-  );
+  if (!this.toolboxOnly) {
+    console.log('HTML layer:', this.htmlTextItems);
+  }
 
 
 
@@ -2566,7 +2672,7 @@ private async ensureActiveHtmlRebuild(): Promise<void> {
     }
     if (isCancelled) return;
 
-    const pdf = await this.openPdfJsDocument();
+    const pdf = await this.getPdfDocument();
     if (isCancelled) return;
 
     // Use a try-catch for the specific rebuild logic
@@ -2654,7 +2760,7 @@ const mupdfRuns =
   extractedItems =
   this.textConverter.htmlItemsFromMuPdf(
     mupdfRuns.filter(
-      item => item.page === pageItem.pageNumber
+      item => item.page === (pageItem.pageNumber ?? pageItem.sourceIndex + 1)
     ),
     pageItem.id,
     this.linkRectsFromAnnotations(
@@ -2662,6 +2768,19 @@ const mupdfRuns =
       viewport
     )
   );
+  let pdfJsTextRuns = this.textConverter.rawItemsFromTextContent(content, viewport, pageItem.id);
+  if (extractedItems.some(item => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(item.text))) {
+    try {
+      const legacyRuns = await this.getLegacyPdfJsTextRuns(pageItem.sourceIndex + 1, pageItem.id, pageItem.rotation);
+      if (legacyRuns.some(run => run.text.trim() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(run.text))) {
+        pdfJsTextRuns = legacyRuns;
+        if (!this.toolboxOnly) console.info('[Main screen] Using legacy PDF.js text extraction for this page; the current PDF.js build returned corrupted text.');
+      }
+    } catch (error) {
+      if (!this.toolboxOnly) console.warn('[Main screen] Legacy PDF.js text extraction could not be used.', error);
+    }
+  }
+  extractedItems = this.repairCorruptedHtmlText(extractedItems, pdfJsTextRuns);
   const hasBrokenText = pdfJsHasBrokenText || extractedItems.some(item => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(item.text));
   const hasHindiText = extractedItems.some(item => /[\u0900-\u097f]/.test(item.text));
     // extractedItems = this.textConverter.htmlItemsFromTextContent(
@@ -2692,12 +2811,27 @@ const mupdfRuns =
 
     // 3. Feed the temporary processing canvas to your downstream functions
     const items = this.applyHtmlItemBackgrounds(extractedItems, processingCanvas, rebuildScale);
+    if (!this.toolboxOnly) {
+      console.groupCollapsed(`[Main screen] Extracted text layer — page ${pageItem.pageNumber ?? pageItem.sourceIndex + 1}`);
+      console.table(items.map(item => ({
+        text: item.text,
+        x: Number(item.x.toFixed(2)), y: Number(item.y.toFixed(2)),
+        width: Number(item.width.toFixed(2)), height: Number(item.height.toFixed(2)),
+        fontFamily: item.exactFont || item.fontFamily,
+        fontWeight: item.fontWeight, fontStyle: item.fontStyle,
+        color: item.color,
+      })));
+      console.groupEnd();
+    }
     const graphicFilteredItems = this.replaceGraphicHtmlItemsWithImages(pageItem, items, processingCanvas, rebuildScale);
 
     let fallbackItems = graphicFilteredItems;
     if (hasBrokenText || hasHindiText || (!fallbackItems.length && this.isMobileScreen())) {
       const replaceItems = hasBrokenText || hasHindiText
-        ? graphicFilteredItems.filter(item => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd\u0900-\u097f]/.test(item.text))
+        // Hindi alone is not a reason to OCR-replace a text run. Keep valid
+        // Devanagari text from the PDF.js repair path and OCR only actual
+        // replacement/control characters.
+        ? graphicFilteredItems.filter(item => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(item.text))
         : [];
       const ocrItems: HtmlTextItem[] = [];
       if (replaceItems.length) {
@@ -2788,6 +2922,82 @@ const mupdfRuns =
   }
 }
 
+
+  private legacyTextRuntimePromise?: Promise<typeof pdfjsLib>;
+  private legacyTextDocumentBytes?: Uint8Array;
+  private legacyTextDocumentPromise?: Promise<{ numPages: number; getPage: (pageNumber: number) => Promise<any>; destroy?: () => Promise<void> }>;
+
+  private async getLegacyPdfJsTextRuns(pageNumber: number, pageId: string, rotation: number): Promise<InspectTextItem[]> {
+    if (!this.legacyTextRuntimePromise) {
+      this.legacyTextRuntimePromise = (async () => {
+        const moduleUrl = new URL('/old/pdf.min.js', window.location.href).href;
+        const runtime = await import(moduleUrl) as typeof pdfjsLib;
+        (runtime.GlobalWorkerOptions as { workerSrc: string }).workerSrc = '/old/pdf.worker.min.js';
+        return runtime;
+      })();
+    }
+
+    if (this.legacyTextDocumentBytes !== this.currentBytes || !this.legacyTextDocumentPromise) {
+      const previousDocument = this.legacyTextDocumentPromise;
+      this.legacyTextDocumentBytes = this.currentBytes;
+      this.legacyTextDocumentPromise = (async () => {
+        void previousDocument?.then(document => document.destroy?.()).catch(() => undefined);
+        const runtime = await this.legacyTextRuntimePromise!;
+        const loadingTask = runtime.getDocument({
+          data: this.currentBytes.slice(),
+          password: this.openPassword || undefined,
+        } as unknown as Parameters<typeof pdfjsLib.getDocument>[0]);
+        loadingTask.onPassword = (updatePassword: (password: string) => void, reason: number) => {
+          const password = window.prompt(
+            reason === 2 ? 'Incorrect PDF password. Enter it again:' : 'Enter the PDF open password:',
+            this.openPassword,
+          );
+          if (password === null) throw new Error('PDF password required.');
+          this.openPassword = password;
+          updatePassword(password);
+        };
+        return loadingTask.promise as Promise<{ numPages: number; getPage: (pageNumber: number) => Promise<any>; destroy?: () => Promise<void> }>;
+      })();
+    }
+
+    const document = await this.legacyTextDocumentPromise;
+    const page = await document.getPage(pageNumber);
+    const viewport = page.getViewport({ scale: 1, rotation });
+    const content = await page.getTextContent();
+    return this.textConverter.rawItemsFromTextContent(content, viewport, pageId);
+  }
+
+  private repairCorruptedHtmlText(items: HtmlTextItem[], pdfJsRuns: InspectTextItem[]): HtmlTextItem[] {
+    const invalidText = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/;
+    const validRuns = pdfJsRuns.filter(run => run.text.trim() && !invalidText.test(run.text));
+    return items.map(item => {
+      if (!invalidText.test(item.text)) return item;
+      const centerY = item.y + item.height / 2;
+      const match = validRuns
+        .map(run => {
+          const xOverlap = Math.max(0, Math.min(item.x + item.width, run.x + run.width) - Math.max(item.x, run.x));
+          const yOverlap = Math.max(0, Math.min(item.y + item.height, run.y + run.height) - Math.max(item.y, run.y));
+          const yDistance = Math.abs(centerY - (run.y + run.height / 2));
+          const xDistance = Math.abs(item.x - run.x);
+          return { run, yDistance, xDistance, score: xOverlap * 2 + yOverlap - xDistance - yDistance * 2 };
+        })
+        .filter(candidate => candidate.yDistance <= Math.max(item.height, candidate.run.height) * 1.25
+          && candidate.xDistance <= Math.max(20, item.width * 1.5))
+        .sort((a, b) => b.score - a.score)[0];
+      if (!match) return item;
+
+      if (!this.toolboxOnly) {
+        console.info('[Main screen] Repaired corrupted MuPDF text with PDF.js text at the matching position.', {
+          originalText: item.text,
+          replacementText: match.run.text,
+          x: item.x,
+          y: item.y,
+          fontFamily: item.exactFont || item.fontFamily,
+        });
+      }
+      return { ...item, text: match.run.text, originalText: match.run.text };
+    });
+  }
 
   private async ocrCanvasToHtmlItems(canvas: HTMLCanvasElement, pageId: string): Promise<HtmlTextItem[]> {
     try {
@@ -2944,7 +3154,7 @@ const mupdfRuns =
       this.paintBlankCanvas(canvas, context, active, renderScale);
       return;
     }
-    const pdf = await this.openPdfJsDocument();
+    const pdf = await this.getPdfDocument();
     const page = await this.runPdfOutsideAngular(() => pdf.getPage(active.sourceIndex + 1));
     const viewport = page.getViewport({ scale: renderScale, rotation: active.rotation });
     canvas.width = Math.floor(viewport.width);
@@ -3002,7 +3212,7 @@ private async renderThumbs(
       return;
     }
 
-    const pdf = await this.openPdfJsDocument();
+    const pdf = await this.getPdfDocument();
     if (thumbnailEpoch !== this.thumbnailRenderEpoch) return;
 
     const quality = this.isMobileScreen() ? 0.5 : 0.7;
@@ -3264,7 +3474,7 @@ private queueThumbRender(): void {
   private async openDocxPdfJsDocument(bytes: Uint8Array): Promise<{ numPages: number; getPage: (pageNumber: number) => Promise<any> }> {
     // Use the app's packaged PDF.js and its matching worker. The files in
     // public/old are a separate, mismatched legacy build.
-    (pdfjsLib.GlobalWorkerOptions as { workerSrc: string }).workerSrc = '/assets/pdf.worker.mjs';
+    (pdfjsLib.GlobalWorkerOptions as { workerSrc: string }).workerSrc =  '/old/pdf.worker.min.js';
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
     const loadingTask = pdfjsLib.getDocument({
@@ -4322,7 +4532,8 @@ private createDocxTable(rows: any[], columns: number[]): Table {
     this.afterPageChange(`${before - this.pages.length} blank-like page(s) removed.`);
   }
 
-  private bookletOrder(): void {
+  private async bookletOrder(): Promise<void> {
+    if (this.pages.length < 2) throw new Error('Open a PDF with at least two pages to create a booklet order.');
     const ordered: PageItem[] = [];
     let left = 0;
     let right = this.pages.length - 1;
@@ -4334,12 +4545,13 @@ private createDocxTable(rows: any[], columns: number[]): Table {
     }
     this.pages = ordered;
     this.afterPageChange('Booklet order created.');
+    await this.downloadPdf(true, 'booklet-order.pdf');
   }
 
   private async downloadFittedPdf(width: number, height: number, name: string): Promise<void> {
     const source = await this.createExportPdf(true);
     const output = await PDFDocument.create();
-    const embedded = await output.embedPdf(await source.save());
+    const embedded = await output.embedPdf(await source.save(), source.getPageIndices());
     embedded.forEach((page) => {
       const target = output.addPage([width, height]);
       const scale = Math.min(width / page.width, height / page.height) * 0.94;
@@ -5186,7 +5398,7 @@ private async structuredTextPages(): Promise<
   }
 
 
-private async getPdfDocument(){
+private async getPdfDocument(): Promise<{ numPages: number; getPage: (pageNumber: number) => Promise<any> }> {
 
   if(this.pdfDocumentCache){
     return this.pdfDocumentCache;

@@ -11,15 +11,16 @@
         <button type="button" class="secondary" (click)="toggleTools()"><i class="fa-solid" [class.fa-eye-slash]="toolsVisible" [class.fa-eye]="!toolsVisible" aria-hidden="true"></i>{{ toolsVisible ? 'Hide tools' : 'Show tools' }}</button>
         <button type="button" class="secondary" [class.active-toggle]="textEditing" (click)="toggleTextEditing()"><i class="fa-solid fa-i-cursor" aria-hidden="true"></i>{{ textEditing ? 'Hide edit guides' : 'Show edit guides' }}</button>
         <div class="page-controls">
-          <button type="button" class="icon" aria-label="Previous page" [disabled]="pageNumber <= 1" (click)="goToPage(pageNumber - 1)">‹</button>
           <span>Page <strong>{{ pageNumber }}</strong> / {{ pageCount }}</span>
-          <button type="button" class="icon" aria-label="Next page" [disabled]="pageNumber >= pageCount" (click)="goToPage(pageNumber + 1)">›</button>
         </div>
+        <button type="button" class="secondary" title="Rotate page left" aria-label="Rotate page left" [disabled]="isSaving || isLoading" (click)="rotateLayeredPages(-90)"><i class="fa-solid fa-rotate-left" aria-hidden="true"></i></button>
+        <button type="button" class="secondary" title="Rotate page right" aria-label="Rotate page right" [disabled]="isSaving || isLoading" (click)="rotateLayeredPages(90)"><i class="fa-solid fa-rotate-right" aria-hidden="true"></i></button>
         <div class="zoom-controls">
           <button type="button" class="icon" aria-label="Zoom out" (click)="changeZoom(-0.1)">−</button>
           <span>{{ zoom * 100 | number:'1.0-0' }}%</span>
           <button type="button" class="icon" aria-label="Zoom in" (click)="changeZoom(0.1)">+</button>
         </div>
+        <button type="button" class="secondary compress-button" title="Compress PDF" [disabled]="isSaving || isLoading" (click)="runTool('compressedPdf')"><i class="fa-solid fa-compress" aria-hidden="true"></i><span>Compress</span></button>
         <button type="button" class="primary download-button" [disabled]="isSaving || isLoading" (click)="downloadEditedPdf()"><i class="fa-solid fa-download" aria-hidden="true"></i>{{ isSaving ? 'Saving…' : 'Download PDF' }}</button>
       }
     </div>
@@ -30,7 +31,7 @@
     <nav class="layered-main-tools" aria-label="PDF editing tools">
       <button type="button" (click)="runTool('insertBlankPage')"><i class="fa-regular fa-file"></i><span>{{ toolText(0, 'Blank') }}</span></button>
       <button type="button" (click)="runTool('addText')"><i class="fa-solid fa-font"></i><span>{{ toolText(40, 'Text') }}</span></button>
-      <button type="button" (click)="runToolSummarizer()"><i class="fa-solid fa-wand-magic-sparkles"></i><span>Summarize</span></button>
+      <button type="button" title="Summarize this PDF with AI" (click)="runToolSummarizer()"><i class="fa-solid fa-wand-magic-sparkles"></i><span>AI Summary</span></button>
       <button type="button" (click)="runTool('chooseImage')"><i class="fa-regular fa-image"></i><span>{{ toolText(41, 'Images') }}</span></button>
       <button type="button" (click)="runTool('addSignature')"><i class="fa-solid fa-signature"></i><span>{{ toolText(42, 'Sign') }}</span></button>
       <button type="button" (click)="runTool('addWhiteout')"><i class="fa-solid fa-eraser"></i><span>{{ toolText(46, 'Whiteout') }}</span></button>
@@ -48,12 +49,53 @@
   @if (status) { <p class="status" aria-live="polite">{{ status }}</p> }
   @if (error) { <p class="error" role="alert">{{ error }}</p> }
 
+  @if (isLoading || isSaving || toolTaskLabel) {
+    <div class="conversion-overlay" role="status" aria-live="polite">
+      <section class="conversion-progress-card">
+        <span class="conversion-progress-icon"><i class="fa-solid fa-arrows-rotate fa-spin" aria-hidden="true"></i></span>
+        <div class="conversion-progress-copy"><strong>{{ taskOverlayTitle }}</strong><span>{{ status || 'Please wait while the task finishes.' }}</span></div>
+        <div class="conversion-progress-track" [class.indeterminate]="isLoading || !!toolTaskLabel" aria-label="Task progress">
+          <span [style.width.%]="isLoading || !!toolTaskLabel ? 38 : taskProgress"></span>
+        </div>
+        @if (!isLoading && !toolTaskLabel) { <small>{{ taskProgress }}%</small> }
+      </section>
+    </div>
+  }
+
   @if (!hasDocument && !isLoading) {
-    <section class="empty-state">
-      <div class="empty-icon">PDF</div>
-      <h1>{{ uiText('home-title', 'Keep the PDF page intact while editing text') }}</h1>
-      <p>{{ uiText('home-description', 'This editor keeps the rendered page underneath and places editable text boxes above it.') }}</p>
-      <button type="button" class="primary" (click)="openFilePicker()">{{ uiText('home-open', 'Choose PDF files') }}</button>
+    <section class="landing-layout" aria-label="PDF workspace">
+      <div class="empty-state">
+        <div class="landing-kicker"><span class="landing-kicker-dot"></span> PDF MASTER STUDIO <span class="landing-kicker-divider"></span> ALL YOUR PDF TOOLS</div>
+        <div class="empty-icon"><i class="fa-solid fa-file-pdf" aria-hidden="true"></i></div>
+        <h1>Everything you need to work with PDFs</h1>
+        <p>Make precise edits, organize pages, convert files, and protect documents in one streamlined workspace.</p>
+        <button type="button" class="primary landing-upload" (click)="openFilePicker()">
+          <i class="fa-solid fa-arrow-up-from-bracket" aria-hidden="true"></i>
+          {{ uiText('home-open', 'Choose PDF files') }}
+          <i class="fa-solid fa-arrow-right landing-upload-arrow" aria-hidden="true"></i>
+        </button>
+        <div class="landing-footnote"><i class="fa-solid fa-lock" aria-hidden="true"></i> Your documents stay on this device</div>
+        <div class="landing-capabilities" aria-label="Workspace capabilities">
+          <span><i class="fa-solid fa-layer-group" aria-hidden="true"></i> Organize</span>
+          <span><i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> Convert</span>
+          <span><i class="fa-solid fa-pen-to-square" aria-hidden="true"></i> Edit</span>
+          <span><i class="fa-solid fa-shield-halved" aria-hidden="true"></i> Protect</span>
+        </div>
+      </div>
+      <section class="featured-functions" aria-labelledby="featured-functions-title">
+        <div class="featured-heading"><div><span>START WITH THE ESSENTIALS</span><h2 id="featured-functions-title">Featured functions</h2></div><p>Choose a PDF to access these tools in your workspace.</p></div>
+        <div class="featured-grid">
+          <article class="featured-card"><span class="featured-icon blue"><i class="fa-solid fa-pen-to-square" aria-hidden="true"></i></span><div><h3>Edit text</h3><p>Update PDF text while keeping the original page visible underneath.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+          <article class="featured-card"><span class="featured-icon ai"><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i></span><div><h3>AI document summary</h3><p>Get a concise overview of the full PDF or focus on selected pages.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+          <article class="featured-card"><span class="featured-icon violet"><i class="fa-solid fa-layer-group" aria-hidden="true"></i></span><div><h3>Organize pages</h3><p>Reorder, rotate, split, extract, duplicate, or merge pages.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+          <article class="featured-card"><span class="featured-icon cyan"><i class="fa-solid fa-file-image" aria-hidden="true"></i></span><div><h3>Convert to images</h3><p>Export pages as PNG or JPEG, or download image collections.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+          <article class="featured-card"><span class="featured-icon amber"><i class="fa-solid fa-file-export" aria-hidden="true"></i></span><div><h3>Convert PDF files</h3><p>Export content to Word, Excel, HTML, or plain text.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+          <article class="featured-card"><span class="featured-icon rose"><i class="fa-solid fa-highlighter" aria-hidden="true"></i></span><div><h3>Annotate and sign</h3><p>Add signatures, highlights, shapes, images, notes, and page numbers.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+          <article class="featured-card"><span class="featured-icon green"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i></span><div><h3>Protect documents</h3><p>Redact content, add password protection, or sanitize metadata.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+          <article class="featured-card"><span class="featured-icon indigo"><i class="fa-solid fa-compress" aria-hidden="true"></i></span><div><h3>Optimize PDFs</h3><p>Compress documents, downsample images, and prepare web-ready files.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+          <article class="featured-card"><span class="featured-icon slate"><i class="fa-solid fa-magnifying-glass-chart" aria-hidden="true"></i></span><div><h3>Search and inspect</h3><p>Find text, inspect document information, and audit page dimensions.</p></div><span class="featured-arrow"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></span></article>
+        </div>
+      </section>
     </section>
   }
 
@@ -61,7 +103,22 @@
 
   @if (hasDocument && !isLoading) {
     <div class="layered-content" [class.tools-hidden]="!toolsVisible">
-    <section class="workspace canvas-workspace" (click)="closeSelection()">
+      <aside class="page-thumbnails" aria-label="PDF page thumbnails">
+        @for (number of pageNumbers; track number) {
+          <div class="page-thumbnail-card" [class.current]="pageNumber === number">
+            <button type="button" class="page-thumbnail" [attr.aria-label]="'Go to page ' + number"
+              [attr.aria-current]="pageNumber === number ? 'page' : null" (click)="goToPage(number)">
+              <canvas #thumbnailCanvas [attr.data-page-number]="number"></canvas>
+              <span>Page {{ number }}</span>
+            </button>
+            <label class="thumbnail-tool-select" [attr.title]="'Include page ' + number + ' in PDF tool actions'">
+              <input type="checkbox" [checked]="toolSelectedPageNumbers.has(number)" (change)="setToolPageSelected(number, $any($event.target).checked)" />
+              <span>Tools</span>
+            </label>
+          </div>
+        }
+      </aside>
+    <section #canvasWorkspace class="workspace canvas-workspace" (click)="closeSelection()" (wheel)="onWorkspaceWheel($event)">
       @if (selectedImage; as image) {
         <div class="element-toolbar" (click)="$event.stopPropagation()" (pointerdown)="$event.stopPropagation()">
           <strong>Image</strong>
@@ -114,6 +171,7 @@
             <div class="shape-run" [class.selected]="selectedShapeId === shape.id" [class.ellipse]="shape.kind === 'ellipse'"
               [class.line]="shape.kind === 'line'" [class.highlight]="shape.kind === 'highlight'" [class.whiteout]="shape.kind === 'whiteout'"
               [style.left.px]="shape.x" [style.top.px]="shape.y" [style.width.px]="shape.width" [style.height.px]="shape.height"
+              [style.transform]="'rotate(' + (shape.rotation || 0) + 'deg)'" style="transform-origin:center center"
               [style.background-color]="shape.color" [style.border-color]="shape.borderColor" [style.border-width.px]="shape.borderWidth"
               (click)="selectShape(shape, $event)" (pointerdown)="beginShapeMove(shape, $event)">
               @if (selectedShapeId === shape.id) { <button type="button" class="element-resize-handle" aria-label="Resize shape" (pointerdown)="beginShapeResize(shape, $event)"></button> }
@@ -123,15 +181,15 @@
         <div class="text-layer" [style.width.px]="pageSize.width" [style.height.px]="pageSize.height" [style.transform]="'scale(' + zoom + ')'">
           @for (run of editableRuns; track run.id) {
             @if (selectedRunId === run.id || hasChanged(run)) {
-              <div class="source-mask" [style.left.px]="run.originalText ? run.originalX : run.x" [style.top.px]="run.originalText ? run.originalY : run.y" [style.width.px]="sourceMaskWidth(run)" [style.height.px]="sourceMaskHeight(run)"></div>
+              <div class="source-mask" [style.left.px]="run.originalText ? run.originalX : run.x" [style.top.px]="run.originalText ? run.originalY : run.y" [style.width.px]="sourceMaskWidth(run)" [style.height.px]="sourceMaskHeight(run)" [style.transform]="'rotate(' + (run.originalRotation || 0) + 'deg)'" style="transform-origin:center center"></div>
             }
             @if (!run.deleted) {
             <textarea class="text-run" [class.selected]="selectedRunId === run.id" [class.changed]="hasChanged(run)" [class.edit-mode]="textEditing"
               rows="1" wrap="off" spellcheck="false" [ngModel]="run.text"
-              [style.left.px]="run.x" [style.top.px]="run.y" [style.width.px]="run.width" [style.height.px]="run.height"
+              [style.left.px]="run.x" [style.top.px]="run.y" [style.width.px]="run.width" [style.height.px]="textEditorHeight(run)"
               [style.font-size.px]="run.fontSize" [style.font-family]="run.fontFamily"
               [style.font-weight]="run.bold ? '700' : '400'" [style.font-style]="run.italic ? 'italic' : 'normal'"
-              [style.text-align]="run.textAlign"
+              [style.text-align]="run.textAlign" [style.transform]="'rotate(' + (run.rotation || 0) + 'deg)'" style="transform-origin:center center"
               [style.background-color]="selectedRunId === run.id || hasChanged(run) ? run.backgroundColor : 'transparent'"
               [style.color]="selectedRunId === run.id || hasChanged(run) ? run.color : 'transparent'"
               (click)="selectRun(run, $event)" (focus)="selectRun(run, $event)" (ngModelChange)="updateRunText(run, $event)" (input)="selectRun(run, $event)"
@@ -146,20 +204,17 @@
           <div class="no-text-hint">No text was extracted from this page. It may be a scan or have an unsupported text encoding.</div>
         }
       </div>
-        <nav class="layer-page-strip" aria-label="Select PDF pages for menu actions">
-          <span>Tool pages</span>
-          @for (number of pageNumbers; track number) {
-            <label [class.current]="pageNumber === number">
-              <input type="checkbox" [checked]="toolSelectedPageNumbers.has(number)" (change)="setToolPageSelected(number, $any($event.target).checked)" />
-              <button type="button" (click)="goToPage(number)" [attr.aria-current]="pageNumber === number ? 'page' : null">{{ number }}</button>
-            </label>
-          }
-        </nav>
     </section>
       <aside class="layer-tool-panel" aria-label="PDF tools">
-        <app-pdf-editor #toolEngine [toolboxOnly]="true" [externalLanguagePicker]="true" [layeredCanUndo]="canUndoLayered" [layeredCanRedo]="canRedoLayered"
+        <app-layered-toolbox-bridge #toolEngine [layeredCanUndo]="canUndoLayered" [layeredCanRedo]="canRedoLayered"
           [beforeToolAction]="beforeToolAction" (layeredVisualToolRequested)="runTool($event)"
-          (layeredHistoryRequested)="runLayeredHistory($event)" (layeredDocumentChanged)="receiveToolDocument($event)"></app-pdf-editor>
+          (layeredImageExportRequested)="exportLayeredImages($event)"
+          (layeredTaskStateChanged)="toolTaskLabel = $event"
+          (layeredBookletRequested)="exportBookletOrder()"
+          (layeredExportRequested)="exportLayeredToolAction($event)"
+          (layeredDuplicateRequested)="duplicateLayeredSelectedPages()"
+          (layeredRotateRequested)="rotateLayeredPages($event)"
+          (layeredHistoryRequested)="runLayeredHistory($event)" (layeredDocumentChanged)="receiveToolDocument($event)"></app-layered-toolbox-bridge>
       </aside>
     </div>
     <footer class="note">The original page stays visible beneath the editable text. Tool actions update this view; downloads preserve the rendered page and Hindi glyphs.</footer>

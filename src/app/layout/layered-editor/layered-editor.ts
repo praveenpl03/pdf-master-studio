@@ -1,10 +1,10 @@
 import { CommonModule } from '@angular/common';
-import { ChangeDetectorRef, Component, ElementRef, HostListener, OnDestroy, ViewChild } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, HostListener, OnDestroy, QueryList, ViewChild, ViewChildren } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import type * as pdfjsLib from 'pdfjs-dist';
 import { degrees, PDFDocument, rgb } from 'pdf-lib';
-import { Mainscreen } from '../mainscreen/mainscreen';
 import { LanguagePickerComponent, MenuLabel, MenuTranslationResult } from '../language-picker/language-picker';
+import { LayeredToolboxBridge } from './layered-toolbox-bridge';
 
 interface EditableTextRun {
   id: string;
@@ -34,6 +34,8 @@ interface EditableTextRun {
   textAlign: 'left' | 'center' | 'right';
   originalTextAlign: 'left' | 'center' | 'right';
   deleted?: boolean;
+  rotation?: number;
+  originalRotation?: number;
 }
 
 interface LayerImage {
@@ -58,6 +60,7 @@ interface LayerShape {
   color: string;
   borderColor: string;
   borderWidth: number;
+  rotation?: number;
 }
 
 type PointerEdit =
@@ -91,15 +94,17 @@ interface PdfFontStyleRun {
 @Component({
   selector: 'app-layered-editor',
   standalone: true,
-  imports: [CommonModule, FormsModule, Mainscreen, LanguagePickerComponent],
+  imports: [CommonModule, FormsModule, LayeredToolboxBridge, LanguagePickerComponent],
   templateUrl: './layered-editor.html',
   styleUrl: './layered-editor.css',
 })
 export class LayeredEditor implements OnDestroy {
   @ViewChild('pageCanvas') pageCanvas?: ElementRef<HTMLCanvasElement>;
+  @ViewChild('canvasWorkspace') canvasWorkspace?: ElementRef<HTMLElement>;
   @ViewChild('fileInput') fileInput?: ElementRef<HTMLInputElement>;
   @ViewChild('imageInput') imageInput?: ElementRef<HTMLInputElement>;
-  @ViewChild('toolEngine') private toolEngine?: Mainscreen;
+  @ViewChildren('thumbnailCanvas') private thumbnailCanvases?: QueryList<ElementRef<HTMLCanvasElement>>;
+  @ViewChild('toolEngine') private toolEngine?: LayeredToolboxBridge;
 
   pageNumber = 1;
   pageCount = 0;
@@ -107,6 +112,8 @@ export class LayeredEditor implements OnDestroy {
   zoom = 2.15;
   isLoading = false;
   isSaving = false;
+  taskProgress = 0;
+  toolTaskLabel = '';
   status = 'Open a PDF to edit text while keeping the original page as the visual background.';
   error = '';
   fileName = '';
@@ -153,6 +160,8 @@ export class LayeredEditor implements OnDestroy {
   private readonly fontStylesByPage = new Map<number, PdfFontStyleRun[]>();
   private pdfRuntimePromise?: Promise<typeof pdfjsLib>;
   private pointerEdit?: PointerEdit;
+  private wheelPageChangePending = false;
+  private toolEngineOutOfSync = false;
   private readonly undoStack: LayeredSnapshot[] = [];
   private readonly redoStack: LayeredSnapshot[] = [];
   readonly editableFonts = [
@@ -189,6 +198,9 @@ export class LayeredEditor implements OnDestroy {
   }
 
   get hasDocument(): boolean { return Boolean(this.document); }
+  get taskOverlayTitle(): string {
+    return this.toolTaskLabel || (this.isSaving ? 'Preparing your export' : 'Opening your PDF');
+  }
   get selectedRun(): EditableTextRun | undefined { return this.editableRuns.find(run => run.id === this.selectedRunId); }
   get selectedImage(): LayerImage | undefined { return (this.imagesByPage.get(this.pageNumber) ?? []).find(image => image.id === this.selectedImageId); }
   get selectedShape(): LayerShape | undefined { return (this.shapesByPage.get(this.pageNumber) ?? []).find(shape => shape.id === this.selectedShapeId); }
@@ -208,6 +220,7 @@ export class LayeredEditor implements OnDestroy {
 
   runTool(action: string): void {
     if (action === 'undo' || action === 'redo') { this.runLayeredHistory(action); return; }
+    if (action === 'insertBlankPage') { void this.insertBlankPage(); return; }
     if (action === 'addText') { this.addTextRun(); return; }
     if (action === 'chooseImage') { this.openImagePicker(); return; }
     if (action === 'addSignature') { this.addTextRun('Signature'); return; }
@@ -217,6 +230,51 @@ export class LayeredEditor implements OnDestroy {
     if (action === 'addEllipse') { this.addShape('ellipse'); return; }
     if (action === 'addLine') { this.addShape('line'); return; }
     void this.toolEngine?.run(action);
+  }
+
+  async insertBlankPage(): Promise<void> {
+    if (!this.document || !this.sourceBytes?.length || this.isLoading || this.isSaving) return;
+    this.error = '';
+    this.isSaving = true;
+    this.status = 'Inserting a blank page…';
+    this.saveCurrentPageEdits();
+    const oldRuns = new Map([...this.editsByPage].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
+    const oldImages = new Map([...this.imagesByPage].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
+    const oldShapes = new Map([...this.shapesByPage].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
+    const oldFonts = new Map([...this.fontStylesByPage].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
+    try {
+      const output = await PDFDocument.load(new Uint8Array(this.sourceBytes));
+      const insertAt = Math.max(0, Math.min(output.getPageCount(), this.pageNumber - 1));
+      output.insertPage(insertAt, [this.pageSize.width, this.pageSize.height]);
+      const saved = await output.save();
+      const bytes = new Uint8Array(saved.length);
+      bytes.set(saved);
+      const shifted = <T>(source: Map<number, T[]>): Map<number, T[]> => new Map([...source].map(([page, values]) => [page > insertAt ? page + 1 : page, values]));
+      const nextSelection = [...this.toolSelectedPageNumbers].map(page => page > insertAt ? page + 1 : page);
+      await this.receiveToolDocument({
+        bytes,
+        fileName: this.fileName,
+        pageNumber: this.pageNumber + 1,
+        selectedPageNumbers: nextSelection,
+      });
+      const restoreShifted = <T>(target: Map<number, T[]>, values: Map<number, T[]>): void => {
+        target.clear();
+        for (const [page, pageValues] of shifted(values)) target.set(page, pageValues);
+      };
+      restoreShifted(this.editsByPage, oldRuns);
+      restoreShifted(this.imagesByPage, oldImages);
+      restoreShifted(this.shapesByPage, oldShapes);
+      restoreShifted(this.fontStylesByPage, oldFonts);
+      this.editableRuns = this.editsByPage.get(this.pageNumber) ?? [];
+      await this.renderCurrentPage();
+      this.toolEngineOutOfSync = true;
+      if (this.document?.numPages === output.getPageCount()) this.status = 'Blank page inserted. Your previous page and its edits remain selected.';
+    } catch (cause) {
+      this.error = cause instanceof Error ? cause.message : 'Could not insert a blank page.';
+      this.status = '';
+    } finally {
+      this.isSaving = false;
+    }
   }
 
   addTextRun(initialText = ''): void {
@@ -357,9 +415,9 @@ export class LayeredEditor implements OnDestroy {
       // The canvas is inside a conditional template. Create it before asking
       // PDF.js to render the first page.
       this.isLoading = false;
+      this.status = `${displayName} opened. Preparing the shared PDF tools…`;
       this.changeDetector.detectChanges();
       await this.renderCurrentPage();
-      this.status = `${displayName} opened. Preparing the shared PDF tools…`;
       await this.toolEngine?.loadFromLayeredEditor(bytes, displayName);
       for (let page = 1; page <= this.pageCount; page++) {
         this.fontStylesByPage.set(page, this.toolEngine?.getLayeredTextMetadata(page) ?? []);
@@ -367,6 +425,8 @@ export class LayeredEditor implements OnDestroy {
       this.applyPdfFontStyles(this.editableRuns);
       this.saveCurrentPageEdits();
       this.status = `${displayName} opened. Click any text line and type to replace it.`;
+      this.toolEngineOutOfSync = false;
+      await this.renderPageThumbnails();
     } catch (cause) {
       this.error = cause instanceof Error ? cause.message : 'Could not open this PDF.';
       this.status = '';
@@ -399,7 +459,60 @@ export class LayeredEditor implements OnDestroy {
     this.selectedImageId = '';
     this.selectedShapeId = '';
     this.editableRuns = this.editsByPage.get(pageNumber) ?? [];
+    this.canvasWorkspace?.nativeElement.scrollTo({ top: 0, left: 0 });
     await this.renderCurrentPage();
+  }
+
+  onWorkspaceWheel(event: WheelEvent): void {
+    if (!this.document || this.isLoading || this.wheelPageChangePending || Math.abs(event.deltaY) < 36) return;
+    const workspace = this.canvasWorkspace?.nativeElement;
+    if (workspace) {
+      const atTop = workspace.scrollTop <= 1;
+      const atBottom = workspace.scrollTop + workspace.clientHeight >= workspace.scrollHeight - 2;
+      if ((event.deltaY < 0 && !atTop) || (event.deltaY > 0 && !atBottom)) return;
+    }
+    const nextPage = this.pageNumber + (event.deltaY > 0 ? 1 : -1);
+    if (nextPage < 1 || nextPage > this.pageCount) return;
+    this.wheelPageChangePending = true;
+    void this.goToPage(nextPage).finally(() => {
+      window.setTimeout(() => { this.wheelPageChangePending = false; }, 260);
+    });
+  }
+
+  private async renderPageThumbnails(): Promise<void> {
+    if (!this.document) return;
+    const document = this.document;
+    await new Promise<void>(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve())));
+    const canvases = this.thumbnailCanvases?.toArray() ?? [];
+    const jobs = canvases.map(reference => ({
+      canvas: reference.nativeElement,
+      pageNumber: Number(reference.nativeElement.dataset['pageNumber']),
+    })).filter(job => Number.isInteger(job.pageNumber) && job.pageNumber >= 1 && job.pageNumber <= this.pageCount);
+    let nextJob = 0;
+    const renderNext = async (): Promise<void> => {
+      while (nextJob < jobs.length) {
+        const job = jobs[nextJob++];
+        const { canvas, pageNumber } = job;
+        try {
+          const page = await document.getPage(pageNumber);
+          const unitViewport = page.getViewport({ scale: 1, rotation: page.rotate });
+          const scale = Math.min(0.22, 92 / unitViewport.width, 132 / unitViewport.height);
+          const viewport = page.getViewport({ scale, rotation: page.rotate });
+          canvas.width = Math.max(1, Math.ceil(viewport.width));
+          canvas.height = Math.max(1, Math.ceil(viewport.height));
+          const context = canvas.getContext('2d');
+          if (!context) continue;
+          await page.render({ canvas, canvasContext: context, viewport }).promise;
+        } catch (cause) {
+          if (!(cause instanceof Error) || cause.name !== 'RenderingCancelledException') {
+            console.warn(`Could not render page ${pageNumber} thumbnail.`, cause);
+          }
+        }
+      }
+    };
+    // A small worker pool renders large documents progressively without
+    // creating dozens of simultaneous PDF.js render tasks.
+    await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, () => renderNext()));
   }
 
   async changeZoom(amount: number): Promise<void> {
@@ -456,6 +569,11 @@ export class LayeredEditor implements OnDestroy {
     const measured = context.measureText(run.text).width + 8;
     run.width = Math.min(Math.max(run.originalWidth, measured), Math.max(run.originalWidth, this.pageSize.width - run.x));
     run.height = Math.max(run.height, run.fontSize * 1.25);
+  }
+
+  textEditorHeight(run: EditableTextRun): number {
+    if (this.selectedRunId !== run.id) return run.height;
+    return Math.max(run.fontSize, Math.min(run.height, run.fontSize * 1.08));
   }
 
   updateRunText(run: EditableTextRun, value: string): void {
@@ -641,17 +759,20 @@ export class LayeredEditor implements OnDestroy {
   async downloadEditedPdf(): Promise<void> {
     if (!this.document || this.isSaving) return;
     this.isSaving = true;
+    this.taskProgress = 0;
     this.error = '';
     this.status = 'Preparing the edited PDF while preserving the original page content…';
     try {
       const ownedBytes = await this.buildEditedPdfBytes();
+      this.taskProgress = Math.max(this.taskProgress, 94);
       const blob = new Blob([ownedBytes.buffer as ArrayBuffer], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const anchor = window.document.createElement('a');
       anchor.href = url;
       anchor.download = `${this.fileName.replace(/\.pdf$/i, '') || 'edited-document'}-visual-edit.pdf`;
       anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+      this.taskProgress = 100;
       this.status = 'Edited PDF downloaded. Unchanged page text and vector content remain intact.';
     } catch (cause) {
       this.error = cause instanceof Error ? cause.message : 'Could not save the edited PDF.';
@@ -659,6 +780,401 @@ export class LayeredEditor implements OnDestroy {
     } finally {
       this.isSaving = false;
     }
+  }
+
+  async exportLayeredImages(options: {
+    action: 'downloadPng' | 'downloadJpeg' | 'downloadSelectedImagesZip' | 'downloadAllImagesZip';
+    type: 'image/png' | 'image/jpeg'; scale: number; quality: number; pageNumber: number; selectedPages: number[];
+  }): Promise<void> {
+    if (!this.document || this.isSaving) return;
+    this.saveCurrentPageEdits();
+    this.isSaving = true;
+    this.taskProgress = 2;
+    this.error = '';
+    const archive = options.action === 'downloadSelectedImagesZip' || options.action === 'downloadAllImagesZip';
+    const targets = options.action === 'downloadAllImagesZip'
+      ? this.pageNumbers
+      : options.action === 'downloadSelectedImagesZip'
+        ? [...this.toolSelectedPageNumbers].filter(page => page >= 1 && page <= this.pageCount).sort((a, b) => a - b)
+        : [Math.min(this.pageCount, Math.max(1, this.pageNumber))];
+    const type = archive ? 'image/png' : options.type;
+    const extension = type === 'image/png' ? 'png' : 'jpg';
+    const files: { name: string; data: Uint8Array }[] = [];
+    try {
+      if (!targets.length) throw new Error('Select at least one page first.');
+      for (const [index, pageNumber] of targets.entries()) {
+        this.status = archive ? `Converting page ${pageNumber} of ${this.pageCount}…` : 'Rendering the current page image…';
+        const canvas = await this.renderSourcePageImage(pageNumber, options.scale, archive);
+        const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(result => result
+          ? resolve(result) : reject(new Error(`Could not encode page ${pageNumber}.`)), type,
+        type === 'image/jpeg' ? Math.max(0.35, Math.min(1, options.quality)) : undefined));
+        if (archive) files.push({ name: `page-${String(pageNumber).padStart(3, '0')}.${extension}`, data: new Uint8Array(await blob.arrayBuffer()) });
+        else this.downloadBlob(blob, `${this.fileName.replace(/\.pdf$/i, '') || 'document'}-page-${pageNumber}.${extension}`, type);
+        canvas.width = 1;
+        canvas.height = 1;
+        this.taskProgress = Math.round(((index + 1) / targets.length) * 90);
+      }
+      if (archive) {
+        const name = options.action === 'downloadAllImagesZip' ? 'all-page-images.zip' : 'selected-page-images.zip';
+        const bytes = this.createZip(files);
+        this.downloadBlob(new Blob([bytes.buffer as ArrayBuffer], { type: 'application/zip' }), name, 'application/zip');
+      }
+      this.taskProgress = 100;
+      this.status = archive ? `Exported ${files.length} page image(s).` : `Page ${targets[0]} exported as ${extension.toUpperCase()}.`;
+    } catch (cause) {
+      this.error = cause instanceof Error ? cause.message : 'Could not export the page image.';
+      this.status = '';
+    } finally {
+      this.isSaving = false;
+    }
+  }
+
+  async exportBookletOrder(): Promise<void> {
+    if (!this.document || !this.sourceBytes?.length || this.isSaving) return;
+    this.saveCurrentPageEdits();
+    this.isSaving = true;
+    this.taskProgress = 1;
+    this.error = '';
+    try {
+      const source = await PDFDocument.load(new Uint8Array(this.sourceBytes));
+      const output = await PDFDocument.create();
+      const order: number[] = [];
+      let left = 0, right = this.pageCount - 1;
+      while (left <= right) {
+        order.push(right);
+        if (left !== right) order.push(left);
+        left += 1;
+        right -= 1;
+      }
+      for (const [index, pageIndex] of order.entries()) {
+        const pageNumber = pageIndex + 1;
+        this.status = `Preparing booklet page ${index + 1} of ${order.length}…`;
+        const runs = this.editsByPage.get(pageNumber) ?? (pageNumber === this.pageNumber ? this.editableRuns : []);
+        const edited = runs.some(run => this.hasChanged(run)) || Boolean(this.imagesByPage.get(pageNumber)?.length)
+          || Boolean(this.shapesByPage.get(pageNumber)?.length);
+        if (!edited) {
+          const [copied] = await output.copyPages(source, [pageIndex]);
+          output.addPage(copied);
+        } else {
+          const canvas = await this.renderSourcePageImage(pageNumber, 2.5, true);
+          const image = await output.embedPng(await new Promise<Uint8Array>((resolve, reject) => canvas.toBlob(async blob => {
+            if (!blob) { reject(new Error(`Could not render booklet page ${pageNumber}.`)); return; }
+            resolve(new Uint8Array(await blob.arrayBuffer()));
+          }, 'image/png')));
+          output.addPage([canvas.width / 2.5, canvas.height / 2.5]).drawImage(image, { x: 0, y: 0, width: canvas.width / 2.5, height: canvas.height / 2.5 });
+          canvas.width = 1; canvas.height = 1;
+        }
+        this.taskProgress = Math.round(((index + 1) / order.length) * 90);
+      }
+      const bytes = await output.save({ useObjectStreams: true });
+      this.downloadBlob(new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), 'booklet-order.pdf', 'application/pdf');
+      this.taskProgress = 100;
+      this.status = 'Booklet order PDF downloaded.';
+    } catch (cause) {
+      this.error = cause instanceof Error ? cause.message : 'Could not create booklet order.';
+      this.status = '';
+    } finally {
+      this.isSaving = false;
+    }
+  }
+
+  async exportLayeredToolAction(action: 'optimize' | 'letterFit' | 'exportHtml' | 'visualRebuild'): Promise<void> {
+    if (!this.document || !this.sourceBytes?.length || this.isSaving) return;
+    this.saveCurrentPageEdits();
+    this.isSaving = true;
+    this.taskProgress = 1;
+    this.error = '';
+    try {
+      if (action === 'visualRebuild') {
+        const source = await PDFDocument.load(new Uint8Array(this.sourceBytes));
+        const output = await PDFDocument.create();
+        for (let pageNumber = 1; pageNumber <= this.pageCount; pageNumber += 1) {
+          this.status = `Rebuilding page ${pageNumber} of ${this.pageCount}…`;
+          const runs = this.editsByPage.get(pageNumber) ?? (pageNumber === this.pageNumber ? this.editableRuns : []);
+          const edited = runs.some(run => this.hasChanged(run)) || Boolean(this.imagesByPage.get(pageNumber)?.length)
+            || Boolean(this.shapesByPage.get(pageNumber)?.length);
+          if (!edited) {
+            const [original] = await output.copyPages(source, [pageNumber - 1]);
+            output.addPage(original);
+          } else {
+            const pdfPage = await this.document.getPage(pageNumber);
+            const unitViewport = pdfPage.getViewport({ scale: 1, rotation: pdfPage.rotate });
+            const canvas = await this.renderSourcePageImage(pageNumber, 2, true);
+            const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error(`Could not render page ${pageNumber}.`)), 'image/jpeg', 0.92));
+            const image = await output.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+            const scaleX = canvas.width / unitViewport.width, scaleY = canvas.height / unitViewport.height;
+            const target = output.addPage([canvas.width / scaleX, canvas.height / scaleY]);
+            target.drawImage(image, { x: 0, y: 0, width: canvas.width / scaleX, height: canvas.height / scaleY });
+            canvas.width = 1; canvas.height = 1;
+          }
+          this.taskProgress = Math.round(pageNumber / this.pageCount * 88);
+        }
+        const bytes = await output.save({ useObjectStreams: true });
+        this.downloadBlob(new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), 'visual-rebuild.pdf', 'application/pdf');
+        this.status = 'Visual Rebuild downloaded. Untouched pages retain their original PDF content; only edited pages are rendered.';
+      } else if (action === 'exportHtml') {
+        const pages: string[] = [];
+        for (let pageNumber = 1; pageNumber <= this.pageCount; pageNumber += 1) {
+          this.status = `Preparing HTML page ${pageNumber} of ${this.pageCount}…`;
+          const sourcePage = await this.document.getPage(pageNumber);
+          const content = await sourcePage.getTextContent();
+          const text = content.items.map(item => 'str' in item ? String(item.str ?? '') : '').filter(Boolean).join(' ');
+          const canvas = await this.renderSourcePageImage(pageNumber, 1.5, true);
+          const preview = canvas.toDataURL('image/jpeg', 0.84);
+          canvas.width = 1; canvas.height = 1;
+          pages.push(`<section><img src="${preview}" alt="PDF page ${pageNumber}"><details><summary>Editable extracted text for page ${pageNumber}</summary><article contenteditable="true">${this.escapeHtml(text)}</article></details></section>`);
+          this.taskProgress = Math.round(pageNumber / this.pageCount * 85);
+        }
+        const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${this.escapeHtml(this.fileName || 'PDF export')}</title><style>body{margin:0;padding:24px;background:#eef2f7;font:14px Arial,sans-serif}section{max-width:900px;margin:0 auto 28px;background:white;box-shadow:0 2px 14px #0002}img{display:block;width:100%;height:auto}details{padding:14px 18px}summary{cursor:pointer;font-weight:700}article{padding-top:12px;line-height:1.6;white-space:pre-wrap;outline-color:#3471d5}</style></head><body>${pages.join('\n')}</body></html>`;
+        this.downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), 'converted.html', 'text/html');
+        this.status = 'HTML export downloaded with original page artwork and editable extracted text.';
+      } else {
+        const editedBytes = await this.buildEditedPdfBytes();
+        if (action === 'optimize') {
+          this.downloadBlob(new Blob([editedBytes.buffer as ArrayBuffer], { type: 'application/pdf' }), 'optimized.pdf', 'application/pdf');
+          this.status = 'Fast Web Save PDF downloaded. The original page artwork is preserved and your layered edits remain in the editor.';
+        } else {
+          const source = await PDFDocument.load(editedBytes);
+          const output = await PDFDocument.create();
+          const pages = await output.embedPdf(editedBytes, source.getPageIndices());
+          for (const page of pages) {
+            const width = 612, height = 792;
+            const scale = Math.min(width / page.width, height / page.height) * 0.94;
+            const target = output.addPage([width, height]);
+            target.drawPage(page, { x: (width - page.width * scale) / 2, y: (height - page.height * scale) / 2, xScale: scale, yScale: scale });
+          }
+          const bytes = await output.save({ useObjectStreams: true });
+          this.downloadBlob(new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), 'letter-fit.pdf', 'application/pdf');
+          this.status = `US Letter fit PDF downloaded with ${pages.length} page(s).`;
+        }
+      }
+      this.taskProgress = 100;
+    } catch (cause) {
+      this.error = cause instanceof Error ? cause.message : 'Could not export this document.';
+      this.status = '';
+    } finally {
+      this.isSaving = false;
+    }
+  }
+
+  async duplicateLayeredSelectedPages(): Promise<void> {
+    if (!this.document || !this.sourceBytes?.length || this.isSaving) return;
+    const selected = [...this.toolSelectedPageNumbers].filter(page => page >= 1 && page <= this.pageCount).sort((a, b) => a - b);
+    if (!selected.length) { this.error = 'Select at least one page to duplicate.'; return; }
+    this.saveCurrentPageEdits();
+    this.isSaving = true;
+    this.taskProgress = 5;
+    this.error = '';
+    const cloneMap = <T extends { id: string; page?: number }>(map: Map<number, T[]>): Map<number, T[]> => new Map([...map].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
+    const oldRuns = cloneMap(this.editsByPage), oldImages = cloneMap(this.imagesByPage), oldShapes = cloneMap(this.shapesByPage);
+    try {
+      const source = await PDFDocument.load(new Uint8Array(this.sourceBytes));
+      const output = await PDFDocument.create();
+      const originalPages = await output.copyPages(source, source.getPageIndices());
+      originalPages.forEach(page => output.addPage(page));
+      const duplicates: { from: number; to: number }[] = [];
+      for (const pageNumber of selected) {
+        const [copy] = await output.copyPages(source, [pageNumber - 1]);
+        output.addPage(copy);
+        duplicates.push({ from: pageNumber, to: output.getPageCount() });
+      }
+      const bytes = await output.save({ useObjectStreams: true });
+      const nextPage = this.pageNumber;
+      await this.receiveToolDocument({ bytes: new Uint8Array(bytes), fileName: this.fileName, pageNumber: nextPage, selectedPageNumbers: selected });
+      const appendClones = <T extends { id: string; page?: number }>(target: Map<number, T[]>, original: Map<number, T[]>): void => {
+        for (const { from, to } of duplicates) {
+          const values = original.get(from) ?? [];
+          if (values.length) target.set(to, values.map(value => ({ ...value, id: `${value.id}-copy-${to}-${Math.random().toString(36).slice(2, 7)}`, ...(value.page === undefined ? {} : { page: to }) })));
+        }
+      };
+      appendClones(this.editsByPage, oldRuns); appendClones(this.imagesByPage, oldImages); appendClones(this.shapesByPage, oldShapes);
+      this.editableRuns = this.editsByPage.get(this.pageNumber) ?? [];
+      this.status = `${duplicates.length} selected page(s) duplicated with their layered edits preserved.`;
+      await this.renderCurrentPage();
+    } catch (cause) {
+      this.error = cause instanceof Error ? cause.message : 'Could not duplicate the selected pages.';
+      this.status = '';
+    } finally {
+      this.isSaving = false;
+    }
+  }
+
+  async rotateLayeredPages(amount: number): Promise<void> {
+    if (!this.document || !this.sourceBytes?.length || this.isSaving) return;
+    this.saveCurrentPageEdits();
+    const targets = [...this.toolSelectedPageNumbers].filter(page => page >= 1 && page <= this.pageCount);
+    if (!targets.length) targets.push(this.pageNumber);
+    const saveMap = <T extends object>(map: Map<number, T[]>): Map<number, T[]> => new Map([...map].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
+    const savedRuns = saveMap(this.editsByPage), savedImages = saveMap(this.imagesByPage), savedShapes = saveMap(this.shapesByPage), savedFonts = saveMap(this.fontStylesByPage);
+    this.isSaving = true;
+    this.taskProgress = 2;
+    this.error = '';
+    try {
+      const pdf = await PDFDocument.load(new Uint8Array(this.sourceBytes));
+      for (const pageNumber of targets) {
+        const sourcePage = await this.document.getPage(pageNumber);
+        const viewport = sourcePage.getViewport({ scale: 1, rotation: sourcePage.rotate });
+        const turns = ((amount % 360) + 360) % 360;
+        const rotateBox = (x: number, y: number, width: number, height: number): { x: number; y: number; width: number; height: number } => {
+          if (turns === 90) return { x: viewport.height - y - height, y: x, width: height, height: width };
+          if (turns === 180) return { x: viewport.width - x - width, y: viewport.height - y - height, width, height };
+          if (turns === 270) return { x: y, y: viewport.width - x - width, width: height, height: width };
+          return { x, y, width, height };
+        };
+        for (const run of savedRuns.get(pageNumber) ?? []) {
+          const currentPoint = rotateBox(run.x + run.width / 2, run.y + run.height / 2, 0, 0);
+          const originalPoint = rotateBox(run.originalX + run.originalWidth / 2, run.originalY + run.originalHeight / 2, 0, 0);
+          run.x = currentPoint.x - run.width / 2; run.y = currentPoint.y - run.height / 2;
+          run.originalX = originalPoint.x - run.originalWidth / 2; run.originalY = originalPoint.y - run.originalHeight / 2;
+          run.rotation = ((run.rotation ?? 0) + amount + 360) % 360;
+          run.originalRotation = ((run.originalRotation ?? 0) + amount + 360) % 360;
+        }
+        const rotateCenter = (x: number, y: number): { x: number; y: number } => turns === 90
+          ? { x: viewport.height - y, y: x }
+          : turns === 180 ? { x: viewport.width - x, y: viewport.height - y }
+            : turns === 270 ? { x: y, y: viewport.width - x } : { x, y };
+        for (const image of savedImages.get(pageNumber) ?? []) {
+          const center = rotateCenter(image.x + image.width / 2, image.y + image.height / 2);
+          image.x = center.x - image.width / 2; image.y = center.y - image.height / 2;
+          image.rotation = (image.rotation + amount + 360) % 360;
+        }
+        for (const shape of savedShapes.get(pageNumber) ?? []) {
+          const center = rotateCenter(shape.x + shape.width / 2, shape.y + shape.height / 2);
+          shape.x = center.x - shape.width / 2; shape.y = center.y - shape.height / 2;
+          shape.rotation = ((shape.rotation ?? 0) + amount + 360) % 360;
+        }
+        const page = pdf.getPage(pageNumber - 1);
+        const rotation = ((page.getRotation().angle + amount) % 360 + 360) % 360;
+        page.setRotation(degrees(rotation));
+      }
+      const bytes = await pdf.save({ useObjectStreams: true });
+      const currentPage = this.pageNumber;
+      const selected = [...this.toolSelectedPageNumbers];
+      await this.receiveToolDocument({ bytes: new Uint8Array(bytes), fileName: this.fileName, pageNumber: currentPage, selectedPageNumbers: selected });
+      const restoreMap = <T>(target: Map<number, T[]>, saved: Map<number, T[]>): void => {
+        target.clear();
+        for (const [page, values] of saved) target.set(page, values);
+      };
+      restoreMap(this.editsByPage, savedRuns); restoreMap(this.imagesByPage, savedImages);
+      restoreMap(this.shapesByPage, savedShapes); restoreMap(this.fontStylesByPage, savedFonts);
+      this.editableRuns = this.editsByPage.get(this.pageNumber) ?? [];
+      await this.renderCurrentPage();
+      this.status = `Rotated ${targets.length} page(s). Text, image, and shape layers remain available for editing.`;
+      this.taskProgress = 100;
+    } catch (cause) {
+      this.error = cause instanceof Error ? cause.message : 'Could not rotate the selected page(s).';
+      this.status = '';
+    } finally {
+      this.isSaving = false;
+    }
+  }
+
+  private async renderSourcePageImage(pageNumber: number, requestedScale: number, batch: boolean): Promise<HTMLCanvasElement> {
+    const source = this.document;
+    if (!source) throw new Error('Open a PDF before exporting images.');
+    const page = await source.getPage(pageNumber);
+    const unitViewport = page.getViewport({ scale: 1, rotation: page.rotate });
+    const requested = Math.max(1, Math.min(7, Number(requestedScale) || 4));
+    const maxPixels = batch ? 5_000_000 : 36_000_000;
+    const scale = Math.min(requested, 10_000 / unitViewport.width, 10_000 / unitViewport.height,
+      Math.sqrt(maxPixels / Math.max(1, unitViewport.width * unitViewport.height)));
+    const viewport = page.getViewport({ scale, rotation: page.rotate });
+    const canvas = window.document.createElement('canvas');
+    canvas.width = Math.max(1, Math.ceil(viewport.width));
+    canvas.height = Math.max(1, Math.ceil(viewport.height));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Could not create an image canvas.');
+    await page.render({ canvas, canvasContext: context, viewport }).promise;
+
+    const runs = this.editsByPage.get(pageNumber) ?? (pageNumber === this.pageNumber ? this.editableRuns : []);
+    const images = this.imagesByPage.get(pageNumber) ?? [];
+    const shapes = this.shapesByPage.get(pageNumber) ?? [];
+    if (!runs.some(run => this.hasChanged(run)) && !images.length && !shapes.length) return canvas;
+
+    // Untouched pages come straight from the source PDF; only a page with live
+    // layered changes receives the canvas paint pass.
+    context.setTransform(scale, 0, 0, scale, 0, 0);
+    for (const image of images) {
+      const element = await this.loadImage(image.dataUrl);
+      context.save();
+      context.translate(image.x + image.width / 2, image.y + image.height / 2);
+      context.rotate(image.rotation * Math.PI / 180);
+      context.drawImage(element, -image.width / 2, -image.height / 2, image.width, image.height);
+      context.restore();
+    }
+    for (const shape of shapes) {
+      context.save(); context.translate(shape.x + shape.width / 2, shape.y + shape.height / 2); context.rotate((shape.rotation ?? 0) * Math.PI / 180); context.strokeStyle = shape.borderColor; context.fillStyle = shape.kind === 'whiteout' ? '#fff' : shape.color; context.lineWidth = shape.borderWidth;
+      if (shape.kind === 'line') { context.beginPath(); context.moveTo(-shape.width / 2, 0); context.lineTo(shape.width / 2, 0); context.stroke(); }
+      else if (shape.kind === 'ellipse') {
+        context.beginPath(); context.ellipse(0, 0, shape.width / 2, shape.height / 2, 0, 0, Math.PI * 2);
+        if (shape.color !== 'transparent') context.fill(); if (shape.borderColor !== 'transparent') context.stroke();
+      } else {
+        if (shape.kind === 'whiteout' || shape.kind === 'highlight' || shape.color !== 'transparent') context.fillRect(-shape.width / 2, -shape.height / 2, shape.width, shape.height);
+        if (shape.kind === 'rectangle' && shape.borderColor !== 'transparent') context.strokeRect(-shape.width / 2, -shape.height / 2, shape.width, shape.height);
+      }
+      context.restore();
+    }
+    for (const run of runs) {
+      if (!this.hasChanged(run)) continue;
+      const x = run.originalText ? run.originalX : run.x;
+      const y = run.originalText ? run.originalY : run.y;
+      const width = this.sourceMaskWidth(run), height = this.sourceMaskHeight(run);
+      const maskRotation = (run.originalRotation ?? 0) * Math.PI / 180;
+      context.save(); context.translate(x + width / 2, y + height / 2); context.rotate(maskRotation);
+      context.fillStyle = '#fff'; context.fillRect(-width / 2, -height / 2, width, height);
+      if (run.backgroundColor && run.backgroundColor.toLowerCase() !== '#ffffff') { context.fillStyle = run.backgroundColor; context.fillRect(-width / 2, -height / 2, width, height); }
+      context.restore();
+      if (run.deleted || !run.text) continue;
+      const font = `${run.italic ? 'italic ' : ''}${run.bold ? '700 ' : '400 '}${run.fontSize}px ${run.fontFamily}`;
+      try { await window.document.fonts.load(font, run.text); } catch { /* use the browser's installed fallback */ }
+      context.save(); context.translate(run.x + run.width / 2, run.y + run.height / 2); context.rotate((run.rotation ?? 0) * Math.PI / 180);
+      context.font = font; context.fillStyle = run.color; context.textBaseline = 'alphabetic'; context.textAlign = run.textAlign;
+      const anchorX = run.textAlign === 'center' ? 0 : run.textAlign === 'right' ? run.width / 2 : -run.width / 2;
+      context.fillText(run.text, anchorX, -run.height / 2 + Math.min(run.height - 1, run.fontSize), run.width);
+      context.restore();
+    }
+    return canvas;
+  }
+
+  private createZip(files: { name: string; data: Uint8Array }[]): Uint8Array {
+    const local: Uint8Array[] = [], central: Uint8Array[] = [];
+    let offset = 0;
+    for (const file of files) {
+      const name = new TextEncoder().encode(file.name), crc = this.crc32(file.data);
+      const lh = new Uint8Array(30 + name.length), lv = new DataView(lh.buffer);
+      lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint32(14, crc, true); lv.setUint32(18, file.data.length, true); lv.setUint32(22, file.data.length, true); lv.setUint16(26, name.length, true); lh.set(name, 30);
+      const ch = new Uint8Array(46 + name.length), cv = new DataView(ch.buffer);
+      cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint32(16, crc, true); cv.setUint32(20, file.data.length, true); cv.setUint32(24, file.data.length, true); cv.setUint16(28, name.length, true); cv.setUint32(42, offset, true); ch.set(name, 46);
+      local.push(lh, file.data); central.push(ch); offset += lh.length + file.data.length;
+    }
+    const centralOffset = offset, centralSize = central.reduce((sum, part) => sum + part.length, 0), end = new Uint8Array(22), view = new DataView(end.buffer);
+    view.setUint32(0, 0x06054b50, true); view.setUint16(8, files.length, true); view.setUint16(10, files.length, true); view.setUint32(12, centralSize, true); view.setUint32(16, centralOffset, true);
+    return this.concatBytes([...local, ...central, end]);
+  }
+
+  private downloadBlob(blob: Blob, name: string, _type: string): void {
+    const url = URL.createObjectURL(blob);
+    const anchor = window.document.createElement('a');
+    anchor.href = url;
+    anchor.download = name;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  }
+
+  private escapeHtml(value: string): string {
+    return value.replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character] ?? character));
+  }
+
+  private crc32(data: Uint8Array): number {
+    let crc = 0xffffffff;
+    for (const byte of data) { crc ^= byte; for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1)); }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  private concatBytes(parts: Uint8Array[]): Uint8Array {
+    const result = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+    let offset = 0; for (const part of parts) { result.set(part, offset); offset += part.length; }
+    return result;
   }
 
   async receiveToolDocument(event: { bytes: Uint8Array; fileName: string; pageNumber?: number; selectedPageNumbers?: number[] }): Promise<void> {
@@ -693,6 +1209,9 @@ export class LayeredEditor implements OnDestroy {
       this.isLoading = false;
       this.changeDetector.detectChanges();
       await this.renderCurrentPage();
+      this.canvasWorkspace?.nativeElement.scrollTo({ top: 0, left: 0 });
+      await this.renderPageThumbnails();
+      this.toolEngineOutOfSync = false;
       this.status = 'Tool changes are applied to the layered view.';
     } catch (cause) {
       this.error = cause instanceof Error ? cause.message : 'Could not refresh the layered view.';
@@ -707,7 +1226,11 @@ export class LayeredEditor implements OnDestroy {
     const hasTextChanges = [...this.editsByPage.values()].some(pageRuns => pageRuns.some(run => this.hasChanged(run)));
     const hasChanges = hasTextChanges || [...this.imagesByPage.values()].some(images => images.length > 0)
       || [...this.shapesByPage.values()].some(shapes => shapes.length > 0);
-    return { bytes: hasChanges ? await this.buildEditedPdfBytes() : undefined, pageNumber: this.pageNumber, selectedPageNumbers: [...this.toolSelectedPageNumbers] };
+    return {
+      bytes: hasChanges ? await this.buildEditedPdfBytes() : this.toolEngineOutOfSync && this.sourceBytes ? new Uint8Array(this.sourceBytes) : undefined,
+      pageNumber: this.pageNumber,
+      selectedPageNumbers: [...this.toolSelectedPageNumbers],
+    };
   }
 
   runLayeredHistory(action: 'undo' | 'redo' | string): void {
@@ -777,10 +1300,11 @@ export class LayeredEditor implements OnDestroy {
           run.originalText ? run.originalY : run.y,
           Math.max(run.originalWidth, run.width),
           Math.max(run.originalHeight, run.height, run.fontSize * 1.25));
-        pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, color: rgb(1, 1, 1) });
+        const maskRotation = degrees(-sourcePage.rotate + (run.originalRotation ?? 0));
+        pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, color: rgb(1, 1, 1), rotate: maskRotation });
         if (run.backgroundColor.toLowerCase() !== '#ffffff') {
           const background = this.pdfColor(run.backgroundColor);
-          pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2,
+          pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, rotate: maskRotation,
             ...(background.color ? { color: background.color, opacity: background.opacity } : {}) });
         }
         if (run.deleted || !run.text) continue;
@@ -803,7 +1327,7 @@ export class LayeredEditor implements OnDestroy {
         const textBlob = await new Promise<Blob>((resolve, reject) => textCanvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not encode edited text.')), 'image/png'));
         const textImage = await output.embedPng(new Uint8Array(await textBlob.arrayBuffer()));
         const textBox = this.viewportRectToPdf(viewport, run.x, run.y, run.width, Math.max(run.height, run.fontSize * 1.4));
-        pdfPage.drawImage(textImage, { x: textBox.x, y: textBox.y, width: textBox.width, height: textBox.height, rotate: degrees(-sourcePage.rotate) });
+        pdfPage.drawImage(textImage, { x: textBox.x, y: textBox.y, width: textBox.width, height: textBox.height, rotate: degrees(-sourcePage.rotate + (run.rotation ?? 0)) });
         textCanvas.width = 1;
         textCanvas.height = 1;
       }
@@ -838,19 +1362,24 @@ export class LayeredEditor implements OnDestroy {
         const fill = this.pdfColor(shape.color);
         const border = this.pdfColor(shape.borderColor);
         if (shape.kind === 'line') {
-          const start = viewport.convertToPdfPoint(shape.x, shape.y + shape.height / 2);
-          const end = viewport.convertToPdfPoint(shape.x + shape.width, shape.y + shape.height / 2);
+          const radians = (shape.rotation ?? 0) * Math.PI / 180;
+          const centerX = shape.x + shape.width / 2, centerY = shape.y + shape.height / 2;
+          const halfWidth = Math.cos(radians) * shape.width / 2, halfHeight = Math.sin(radians) * shape.width / 2;
+          const start = viewport.convertToPdfPoint(centerX - halfWidth, centerY - halfHeight);
+          const end = viewport.convertToPdfPoint(centerX + halfWidth, centerY + halfHeight);
           pdfPage.drawLine({ start: { x: start[0], y: start[1] }, end: { x: end[0], y: end[1] }, thickness: Math.max(1, shape.borderWidth), color: border.color, opacity: border.opacity });
         } else if (shape.kind === 'ellipse') {
-          pdfPage.drawEllipse({ x: box.x + box.width / 2, y: box.y + box.height / 2, xScale: box.width / 2, yScale: box.height / 2,
+          pdfPage.drawEllipse({ x: box.x + box.width / 2, y: box.y + box.height / 2, xScale: box.width / 2, yScale: box.height / 2, rotate: degrees(-sourcePage.rotate + (shape.rotation ?? 0)),
             borderColor: border.color, borderWidth: shape.borderWidth, color: fill.color, opacity: fill.opacity, borderOpacity: border.opacity });
         } else {
-          pdfPage.drawRectangle({ x: box.x, y: box.y, width: box.width, height: box.height,
+          pdfPage.drawRectangle({ x: box.x, y: box.y, width: box.width, height: box.height, rotate: degrees(-sourcePage.rotate + (shape.rotation ?? 0)),
             ...(fill.color ? { color: fill.color, opacity: fill.opacity } : {}),
             ...(shape.kind !== 'whiteout' && shape.kind !== 'highlight' ? { borderColor: border.color, borderWidth: shape.borderWidth, borderOpacity: border.opacity } : {}) });
         }
       }
+      if (this.isSaving) this.taskProgress = Math.max(this.taskProgress, Math.round((index / Math.max(1, this.pageCount)) * 88));
     }
+    if (this.isSaving) this.taskProgress = Math.max(this.taskProgress, 91);
     const saved = await output.save();
     const ownedBytes = new Uint8Array(saved.length);
     ownedBytes.set(saved);
@@ -951,6 +1480,15 @@ export class LayeredEditor implements OnDestroy {
         return [run];
       });
       this.applyPdfFontStyles(this.editableRuns);
+      console.groupCollapsed(`[Layered editor] Extracted text layer — page ${this.pageNumber}`);
+      console.table(this.editableRuns.map(run => ({
+        text: run.text,
+        x: Number(run.x.toFixed(2)), y: Number(run.y.toFixed(2)),
+        width: Number(run.width.toFixed(2)), height: Number(run.height.toFixed(2)),
+        fontFamily: run.fontFamily, fontSize: Number(run.fontSize.toFixed(2)),
+        bold: run.bold, italic: run.italic, color: run.color,
+      })));
+      console.groupEnd();
       this.editsByPage.set(this.pageNumber, this.editableRuns.map(run => ({ ...run })));
     }
   }

@@ -613,11 +613,6 @@ private  cleanMuPdfFont(
         
 
 const style = item.fontName ? content.styles?.[item.fontName] : undefined;
-console.log('DEBUG FONT:', { 
-    fontName: item.fontName, 
-    styleFamily: style?.fontFamily, 
-    label: `${item.fontName ?? ''} ${style?.fontFamily ?? ''}` 
-});
         const fontLabel = `${item.fontName ?? ''} ${style?.fontFamily ?? ''}`;
         const isBold = /bold|black|heavy|demi|semi|w00/i.test(fontLabel);
   

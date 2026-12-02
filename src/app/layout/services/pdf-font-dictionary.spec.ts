@@ -1,13 +1,13 @@
 import { TestBed } from '@angular/core/testing';
 
-import { PdfFontDictionary } from './pdf-font-dictionary';
+import { PdfFontDictionaryService } from './pdf-font-dictionary';
 
-describe('PdfFontDictionary', () => {
-  let service: PdfFontDictionary;
+describe('PdfFontDictionaryService', () => {
+  let service: PdfFontDictionaryService;
 
   beforeEach(() => {
     TestBed.configureTestingModule({});
-    service = TestBed.inject(PdfFontDictionary);
+    service = TestBed.inject(PdfFontDictionaryService);
   });
 
   it('should be created', () => {
