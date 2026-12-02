@@ -168,6 +168,13 @@ export class LocalSummarizerComponent {
         this.summary = await this.summarizeWithChrome(text, `${instructions}\n${prompt}`);
       } else {
         await this.waitForServer();
+        const cleanText = text
+  .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '') // Strips nasty hidden control characters
+  .replace(/[\uFFFD\uFFFE\uFFFF]/g, '')
+  .replace(/[^\x00-\x7F]/g, ' ')  // Removes all non-ASCII mojibake symbols
+  .replace(/\s+/g, ' ')           // Collapses excess spaces
+  .trim();
+   
         const response = await fetch('http://127.0.0.1:9931/v1/chat/completions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -177,7 +184,7 @@ export class LocalSummarizerComponent {
             max_tokens: outputTokens[this.style],
             messages: [
               { role: 'system', content: instructions },
-              { role: 'user', content: `${prompt}\n\n${text}` },
+              { role: 'user', content: `${prompt}\n\n${cleanText}` },
             ],
           }),
           signal: AbortSignal.timeout(300_000),
