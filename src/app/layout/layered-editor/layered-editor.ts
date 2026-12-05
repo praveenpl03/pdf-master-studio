@@ -251,12 +251,16 @@ export class LayeredEditor implements OnDestroy {
       bytes.set(saved);
       const shifted = <T>(source: Map<number, T[]>): Map<number, T[]> => new Map([...source].map(([page, values]) => [page > insertAt ? page + 1 : page, values]));
       const nextSelection = [...this.toolSelectedPageNumbers].map(page => page > insertAt ? page + 1 : page);
-      await this.receiveToolDocument({
-        bytes,
-        fileName: this.fileName,
-        pageNumber: this.pageNumber + 1,
-        selectedPageNumbers: nextSelection,
-      });
+      this.renderTask?.cancel();
+      await this.loadingTask?.destroy();
+      const runtime = await this.getPdfJsRuntime();
+      this.sourceBytes = bytes;
+      this.loadingTask = runtime.getDocument({ data: bytes.slice() });
+      this.document = await this.loadingTask.promise;
+      this.pageCount = this.document.numPages;
+      this.pageNumber = Math.min(insertAt + 1, this.pageCount);
+      this.toolSelectedPageNumbers = new Set(nextSelection.filter(page => page <= this.pageCount));
+      if (!this.toolSelectedPageNumbers.size) this.toolSelectedPageNumbers.add(this.pageNumber);
       const restoreShifted = <T>(target: Map<number, T[]>, values: Map<number, T[]>): void => {
         target.clear();
         for (const [page, pageValues] of shifted(values)) target.set(page, pageValues);
@@ -266,9 +270,16 @@ export class LayeredEditor implements OnDestroy {
       restoreShifted(this.shapesByPage, oldShapes);
       restoreShifted(this.fontStylesByPage, oldFonts);
       this.editableRuns = this.editsByPage.get(this.pageNumber) ?? [];
+      this.undoStack.length = 0;
+      this.redoStack.length = 0;
+      this.changeDetector.detectChanges();
       await this.renderCurrentPage();
+      await this.renderPageThumbnails();
       this.toolEngineOutOfSync = true;
-      if (this.document?.numPages === output.getPageCount()) this.status = 'Blank page inserted. Your previous page and its edits remain selected.';
+      if (this.document?.numPages === output.getPageCount()) {
+        this.addTextRun('');
+        this.status = 'Blank page inserted and ready for typing. The original page and its edits are preserved.';
+      }
     } catch (cause) {
       this.error = cause instanceof Error ? cause.message : 'Could not insert a blank page.';
       this.status = '';
