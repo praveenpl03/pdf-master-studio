@@ -3,6 +3,8 @@ import { ChangeDetectorRef, Component, ElementRef, HostListener, OnDestroy, Quer
 import { FormsModule } from '@angular/forms';
 import type * as pdfjsLib from 'pdfjs-dist';
 import { degrees, PDFDocument, rgb } from 'pdf-lib';
+import { OcrService } from '../services/pdf-ocr.service';
+import { GoogleFontItem, GoogleFontService } from '../mainscreen/fonts/font-catalog';
 import { LanguagePickerComponent, MenuLabel, MenuTranslationResult } from '../language-picker/language-picker';
 import { LayeredToolboxBridge } from './layered-toolbox-bridge';
 
@@ -21,6 +23,12 @@ interface EditableTextRun {
   originalHeight: number;
   fontSize: number;
   originalFontSize: number;
+  /** PDF font descriptor name; fontFamily is the browser face used for rendering. */
+  sourceFontName?: string;
+  /** Font ascent/descent are ratios of fontSize, retained to keep the PDF baseline aligned. */
+  baselineAscent?: number;
+  baselineDescent?: number;
+  lineHeight?: number;
   fontFamily: string;
   originalFontFamily: string;
   color: string;
@@ -34,6 +42,7 @@ interface EditableTextRun {
   textAlign: 'left' | 'center' | 'right';
   originalTextAlign: 'left' | 'center' | 'right';
   deleted?: boolean;
+  ocrConfidence?: number;
   rotation?: number;
   originalRotation?: number;
 }
@@ -109,6 +118,7 @@ export class LayeredEditor implements OnDestroy {
   pageNumber = 1;
   pageCount = 0;
   toolSelectedPageNumbers = new Set<number>();
+  backgroundHiddenPages = new Set<number>();
   zoom = 2.15;
   isLoading = false;
   isSaving = false;
@@ -119,6 +129,8 @@ export class LayeredEditor implements OnDestroy {
   fileName = '';
   engineVersion = 'Loading PDF.js…';
   editableRuns: EditableTextRun[] = [];
+  embeddedPdfFonts: Array<{ family: string; label: string }> = [];
+  googleFonts: GoogleFontItem[] = [];
   selectedRunId = '';
   selectedImageId = '';
   selectedShapeId = '';
@@ -158,6 +170,8 @@ export class LayeredEditor implements OnDestroy {
   private readonly imagesByPage = new Map<number, LayerImage[]>();
   private readonly shapesByPage = new Map<number, LayerShape[]>();
   private readonly fontStylesByPage = new Map<number, PdfFontStyleRun[]>();
+  private readonly loadedPdfFonts = new WeakMap<object, Map<string, Promise<string | undefined>>>();
+  private readonly ocrService = new OcrService();
   private pdfRuntimePromise?: Promise<typeof pdfjsLib>;
   private pointerEdit?: PointerEdit;
   private wheelPageChangePending = false;
@@ -172,7 +186,10 @@ export class LayeredEditor implements OnDestroy {
 
   get pageNumbers(): number[] { return Array.from({ length: this.pageCount }, (_, index) => index + 1); }
 
-  constructor(private readonly changeDetector: ChangeDetectorRef) {
+  constructor(
+    private readonly changeDetector: ChangeDetectorRef,
+    private readonly fontService: GoogleFontService,
+  ) {
     try {
       this.uiLanguage = localStorage.getItem('pdf-master-studio-language') || 'English';
       this.menuTranslations = JSON.parse(localStorage.getItem('pdf-master-studio-menu-translations') || '{}') as Record<string, string>;
@@ -180,6 +197,10 @@ export class LayeredEditor implements OnDestroy {
       this.uiLanguage = 'English';
       this.menuTranslations = {};
     }
+    this.fontService.loadFontsFromAssets().subscribe({
+      next: fonts => { this.googleFonts = fonts; },
+      error: error => console.warn('[Layered editor] Could not load bundled font metadata.', error),
+    });
   }
 
   uiText(id: string, fallback: string): string { return this.menuTranslations[`ui-${id}`] || fallback; }
@@ -212,10 +233,21 @@ export class LayeredEditor implements OnDestroy {
   ngOnDestroy(): void {
     this.renderTask?.cancel();
     void this.loadingTask?.destroy();
+    void this.ocrService.terminate();
   }
 
   openFilePicker(): void {
     this.fileInput?.nativeElement.click();
+  }
+
+  togglePageBackground(): void {
+    const next = new Set(this.backgroundHiddenPages);
+    if (next.has(this.pageNumber)) next.delete(this.pageNumber);
+    else next.add(this.pageNumber);
+    this.backgroundHiddenPages = next;
+    this.status = next.has(this.pageNumber)
+      ? `Page ${this.pageNumber} background hidden. Download to create a white page with its text and edit layers.`
+      : `Page ${this.pageNumber} background restored.`;
   }
 
   runTool(action: string): void {
@@ -296,6 +328,7 @@ export class LayeredEditor implements OnDestroy {
       page: this.pageNumber, text: initialText, originalText: '',
       x: Math.max(0, (this.pageSize.width - 180) / 2), y: Math.max(0, this.pageSize.height / 2),
       originalX: 0, originalY: 0, width: 180, originalWidth: 0, height: fontSize * 1.5, originalHeight: 0,
+      baselineAscent: 0.8, baselineDescent: 0.2, lineHeight: 1.2,
       fontSize, originalFontSize: fontSize, fontFamily: 'Arial', originalFontFamily: 'Arial',
       color: '#111111', originalColor: '#111111', backgroundColor: '#ffffff', originalBackgroundColor: '#ffffff', bold: false, originalBold: false,
       italic: false, originalItalic: false, textAlign: 'left', originalTextAlign: 'left',
@@ -309,9 +342,16 @@ export class LayeredEditor implements OnDestroy {
     this.status = 'Text box added. Type text and use the text toolbar to format or resize it.';
     this.changeDetector.detectChanges();
     window.setTimeout(() => {
-      const field = window.document.querySelector<HTMLTextAreaElement>('.text-run.selected');
+      const field = window.document.querySelector<HTMLElement>('.text-run.selected');
       field?.focus();
-      if (field) field.setSelectionRange(field.value.length, field.value.length);
+      if (field) {
+        const selection = window.getSelection();
+        const range = window.document.createRange();
+        range.selectNodeContents(field);
+        range.collapse(false);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      }
     });
   }
 
@@ -577,14 +617,14 @@ export class LayeredEditor implements OnDestroy {
     const context = canvas.getContext('2d');
     if (!context) return;
     context.font = `${run.italic ? 'italic ' : ''}${run.bold ? '700 ' : '400 '}${run.fontSize}px ${run.fontFamily}`;
-    const measured = context.measureText(run.text).width + 8;
-    run.width = Math.min(Math.max(run.originalWidth, measured), Math.max(run.originalWidth, this.pageSize.width - run.x));
+    const measured = Math.ceil(context.measureText(run.text).width + 2);
+    const maxPageWidth = Math.max(run.originalWidth, this.pageSize.width - run.x);
+    run.width = Math.min(Math.max(run.originalWidth, measured), maxPageWidth);
     run.height = Math.max(run.height, run.fontSize * 1.25);
   }
 
   textEditorHeight(run: EditableTextRun): number {
-    if (this.selectedRunId !== run.id) return run.height;
-    return Math.max(run.fontSize, Math.min(run.height, run.fontSize * 1.08));
+    return Math.max(run.height, run.fontSize * (run.lineHeight ?? 1));
   }
 
   updateRunText(run: EditableTextRun, value: string): void {
@@ -592,6 +632,11 @@ export class LayeredEditor implements OnDestroy {
     run.text = value;
     run.deleted = false;
     this.resizeRunForText(run);
+  }
+
+  updateRunTextFromElement(run: EditableTextRun, event: Event): void {
+    const element = event.currentTarget as HTMLElement;
+    this.updateRunText(run, element.innerText.replace(/[\r\n]+/g, ''));
   }
 
   setRunFontSize(run: EditableTextRun, size: number): void {
@@ -609,9 +654,24 @@ export class LayeredEditor implements OnDestroy {
   increaseRunFontSize(run: EditableTextRun): void { this.setRunFontSize(run, run.fontSize + 2); }
   decreaseRunFontSize(run: EditableTextRun): void { this.setRunFontSize(run, run.fontSize - 2); }
 
-  setRunFontFamily(run: EditableTextRun, family: string): void {
+  fontSizeInPoints(run: EditableTextRun): number {
+    return Math.ceil(run.fontSize * 72 / 96);
+  }
+
+  setRunFontSizeInPoints(run: EditableTextRun, points: number): void {
+    if (Number.isFinite(points)) this.setRunFontSize(run, points * 96 / 72);
+  }
+
+  async setRunFontFamily(run: EditableTextRun, family: string): Promise<void> {
     if (run.fontFamily === family) return;
+    await this.fontService.loadFontToDOM(family);
     this.recordLayeredHistory(); run.fontFamily = family; this.resizeRunForText(run);
+  }
+
+  hasFontOption(family: string): boolean {
+    return this.editableFonts.includes(family)
+      || this.googleFonts.some(font => font.family === family)
+      || this.embeddedPdfFonts.some(font => font.family === family);
   }
   setRunColor(run: EditableTextRun, color: string): void {
     if (run.color === color) return;
@@ -760,11 +820,19 @@ export class LayeredEditor implements OnDestroy {
   }
 
   sourceMaskWidth(run: EditableTextRun): number {
-    return run.originalText ? Math.max(run.originalWidth, run.width) : run.width;
+    return (run.originalText ? Math.max(run.originalWidth, run.width) : run.width) + 4;
   }
 
   sourceMaskHeight(run: EditableTextRun): number {
-    return run.originalText ? Math.max(run.originalHeight, run.height, run.fontSize * 1.4) : run.height;
+    return Math.max(run.originalText ? Math.max(run.originalHeight, run.height, run.fontSize * 1.4) : run.height, run.fontSize * 1.15) + 2;
+  }
+
+  sourceMaskLeft(run: EditableTextRun): number {
+    return (run.originalText ? run.originalX : run.x) - 2;
+  }
+
+  sourceMaskTop(run: EditableTextRun): number {
+    return (run.originalText ? run.originalY : run.y) - 1;
   }
 
   async downloadEditedPdf(): Promise<void> {
@@ -1141,7 +1209,7 @@ export class LayeredEditor implements OnDestroy {
       context.save(); context.translate(run.x + run.width / 2, run.y + run.height / 2); context.rotate((run.rotation ?? 0) * Math.PI / 180);
       context.font = font; context.fillStyle = run.color; context.textBaseline = 'alphabetic'; context.textAlign = run.textAlign;
       const anchorX = run.textAlign === 'center' ? 0 : run.textAlign === 'right' ? run.width / 2 : -run.width / 2;
-      context.fillText(run.text, anchorX, -run.height / 2 + Math.min(run.height - 1, run.fontSize), run.width);
+      context.fillText(run.text, anchorX, -run.height / 2 + Math.min(run.height - 1, run.fontSize * (run.baselineAscent ?? 0.8)), run.width);
       context.restore();
     }
     return canvas;
@@ -1303,20 +1371,30 @@ export class LayeredEditor implements OnDestroy {
       const viewport = sourcePage.getViewport({ scale: 1, rotation: sourcePage.rotate });
       const pdfPage = pdfPages[index - 1];
       if (!pdfPage) continue;
+      const backgroundHidden = this.backgroundHiddenPages.has(index);
+      if (backgroundHidden) {
+        const whitePage = this.viewportRectToPdf(viewport, 0, 0, viewport.width, viewport.height);
+        pdfPage.drawRectangle({ ...whitePage, color: rgb(1, 1, 1) });
+      }
 
       for (const run of this.editsByPage.get(index) ?? []) {
-        if (!this.hasChanged(run)) continue;
+        if (!backgroundHidden && !this.hasChanged(run)) continue;
+        if (backgroundHidden) {
+          if (run.deleted || !run.text) continue;
+        }
         const mask = this.viewportRectToPdf(viewport,
           run.originalText ? run.originalX : run.x,
           run.originalText ? run.originalY : run.y,
           Math.max(run.originalWidth, run.width),
           Math.max(run.originalHeight, run.height, run.fontSize * 1.25));
         const maskRotation = degrees(-sourcePage.rotate + (run.originalRotation ?? 0));
-        pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, color: rgb(1, 1, 1), rotate: maskRotation });
-        if (run.backgroundColor.toLowerCase() !== '#ffffff') {
-          const background = this.pdfColor(run.backgroundColor);
-          pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, rotate: maskRotation,
-            ...(background.color ? { color: background.color, opacity: background.opacity } : {}) });
+        if (!backgroundHidden) {
+          pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, color: rgb(1, 1, 1), rotate: maskRotation });
+          if (run.backgroundColor.toLowerCase() !== '#ffffff') {
+            const background = this.pdfColor(run.backgroundColor);
+            pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, rotate: maskRotation,
+              ...(background.color ? { color: background.color, opacity: background.opacity } : {}) });
+          }
         }
         if (run.deleted || !run.text) continue;
 
@@ -1334,7 +1412,7 @@ export class LayeredEditor implements OnDestroy {
         textContext.textAlign = run.textAlign;
         textContext.fillStyle = run.color;
         const anchorX = run.textAlign === 'center' ? run.width / 2 : run.textAlign === 'right' ? run.width : 0;
-        textContext.fillText(run.text, anchorX, Math.min(run.height - 1, run.fontSize), run.width);
+        textContext.fillText(run.text, anchorX, Math.min(run.height - 1, run.fontSize * (run.baselineAscent ?? 0.8)), run.width);
         const textBlob = await new Promise<Blob>((resolve, reject) => textCanvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not encode edited text.')), 'image/png'));
         const textImage = await output.embedPng(new Uint8Array(await textBlob.arrayBuffer()));
         const textBox = this.viewportRectToPdf(viewport, run.x, run.y, run.width, Math.max(run.height, run.fontSize * 1.4));
@@ -1397,6 +1475,153 @@ export class LayeredEditor implements OnDestroy {
     return ownedBytes;
   }
 
+  private async logPdfJsPageContent(
+    page: pdfjsLib.PDFPageProxy,
+    runtime: typeof pdfjsLib,
+    generation: number,
+  ): Promise<void> {
+    try {
+      const [textResult, operatorsResult, annotationsResult] = await Promise.allSettled([
+        page.getTextContent({ includeMarkedContent: true }),
+        page.getOperatorList(),
+        page.getAnnotations({ intent: 'display' }),
+      ]);
+      if (generation !== this.renderGeneration) return;
+
+      const opsById = new Map<number, string>();
+      for (const [name, id] of Object.entries(runtime.OPS as Record<string, number>)) {
+        if (typeof id === 'number' && !opsById.has(id)) opsById.set(id, name);
+      }
+      const textContent = textResult.status === 'fulfilled' ? textResult.value : undefined;
+      const operatorList = operatorsResult.status === 'fulfilled' ? operatorsResult.value : undefined;
+      const operatorRows = operatorList?.fnArray.map((id, index) => ({
+        index,
+        operation: opsById.get(id) ?? `unknown(${id})`,
+        args: operatorList.argsArray[index],
+      })) ?? [];
+      const imageOperations = operatorRows.filter(row => /image|jpeg/i.test(row.operation));
+      const vectorOperations = operatorRows.filter(row => /path|curve|moveTo|lineTo|rectangle|fill|stroke|clip|pattern|shading/i.test(row.operation));
+      const colorOperations = operatorRows.filter(row => /color|gray|rgb|cmyk|pattern/i.test(row.operation));
+
+      const summarizeObject = (id: string, value: unknown) => {
+        const object = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+        const data = object['data'];
+        const bitmap = object['bitmap'] as { width?: number; height?: number } | undefined;
+        return {
+          id,
+          type: (value as { constructor?: { name?: string } } | null)?.constructor?.name ?? typeof value,
+          width: object['width'] ?? bitmap?.width,
+          height: object['height'] ?? bitmap?.height,
+          dataBytes: ArrayBuffer.isView(data) ? data.byteLength : undefined,
+          pixelDataType: data && typeof data === 'object' ? (data as { constructor?: { name?: string } }).constructor?.name : undefined,
+          pixelDataBytes: ArrayBuffer.isView(data) ? data.byteLength : undefined,
+          softMask: object['smask'] ?? object['mask'] ?? object['alpha'],
+          keys: Object.keys(object).join(', '),
+          value,
+        };
+      };
+      const listResolvedObjects = (objects: unknown): [string, unknown][] => {
+        if (!objects || typeof (objects as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') return [];
+        try { return Array.from(objects as Iterable<[string, unknown]>); } catch { return []; }
+      };
+      const pageObjects = listResolvedObjects(page.objs)
+        .map(([id, value]) => summarizeObject(id, value));
+      const sharedObjects = listResolvedObjects(page.commonObjs)
+        .map(([id, value]) => summarizeObject(id, value));
+      const imageResources = imageOperations.map(operation => {
+        const args = Array.isArray(operation.args) ? operation.args : [operation.args];
+        const resourceIds = args.filter((value): value is string => typeof value === 'string' && page.objs.has(value));
+        const resources = resourceIds.flatMap(id => {
+          try { return [summarizeObject(id, page.objs.get(id))]; } catch { return []; }
+        });
+        const inlineImages = args.flatMap((value, index) =>
+          value && typeof value === 'object' ? [summarizeObject(`inline-op-${operation.index}-arg-${index}`, value)] : []);
+        return { index: operation.index, operation: operation.operation, args, resources, inlineImages };
+      });
+      const viewport = page.getViewport({ scale: 1, rotation: page.rotate });
+      const imagePlacements: Array<Record<string, unknown>> = [];
+      const vectorOperationsWithState: Array<Record<string, unknown>> = [];
+      let ctm = [1, 0, 0, 1, 0, 0];
+      const ctmStack: number[][] = [];
+      let fillColorState: unknown;
+      let strokeColorState: unknown;
+      const colorStack: Array<{ fill: unknown; stroke: unknown }> = [];
+      const multiplyMatrices = (left: number[], right: number[]) => [
+        left[0] * right[0] + left[2] * right[1], left[1] * right[0] + left[3] * right[1],
+        left[0] * right[2] + left[2] * right[3], left[1] * right[2] + left[3] * right[3],
+        left[0] * right[4] + left[2] * right[5] + left[4], left[1] * right[4] + left[3] * right[5] + left[5],
+      ];
+      for (const operation of operatorRows) {
+        if (operation.operation === 'save') {
+          ctmStack.push([...ctm]);
+          colorStack.push({ fill: fillColorState, stroke: strokeColorState });
+        } else if (operation.operation === 'restore') {
+          ctm = ctmStack.pop() ?? [1, 0, 0, 1, 0, 0];
+          const colors = colorStack.pop();
+          fillColorState = colors?.fill;
+          strokeColorState = colors?.stroke;
+        }
+        else if (operation.operation === 'transform') {
+          const args = Array.isArray(operation.args) ? operation.args : [];
+          const matrix = Array.isArray(args[0]) ? args[0] as number[] : args as number[];
+          if (matrix.length >= 6 && matrix.slice(0, 6).every(Number.isFinite)) ctm = multiplyMatrices(ctm, matrix);
+        }
+        if (/fill.*(color|rgb|gray|cmyk)|setFillColor|setNonstrokingcolor/i.test(operation.operation)) fillColorState = operation.args;
+        if (/stroke.*(color|rgb|gray|cmyk)|setStrokeColor|setStrokingcolor/i.test(operation.operation)) strokeColorState = operation.args;
+        if (/moveTo|lineTo|curve|rectangle|fill|stroke|paintPattern|showText|showSpacedText/i.test(operation.operation)) {
+          vectorOperationsWithState.push({
+            ...operation,
+            ctm: [...ctm],
+            activeFillColor: fillColorState,
+            activeStrokeColor: strokeColorState,
+          });
+        }
+        if (!/image|jpeg/i.test(operation.operation)) continue;
+        const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => ({
+          x: ctm[0] * x + ctm[2] * y + ctm[4],
+          y: ctm[1] * x + ctm[3] * y + ctm[5],
+        }));
+        const x = Math.min(...corners.map(point => point.x));
+        const y = Math.min(...corners.map(point => point.y));
+        const width = Math.max(...corners.map(point => point.x)) - x;
+        const height = Math.max(...corners.map(point => point.y)) - y;
+        const coverage = width * height / Math.max(1, viewport.width * viewport.height);
+        imagePlacements.push({
+          index: operation.index,
+          operation: operation.operation,
+          args: operation.args,
+          ctm: [...ctm],
+          estimatedBounds: { x, y, width, height },
+          estimatedPageCoverage: Number(coverage.toFixed(4)),
+          likelyBackgroundCandidate: coverage >= 0.5 && operation.index <= operatorRows.length * 0.2,
+        });
+      }
+      const markedContent = textContent?.items.filter(item => 'type' in item) ?? [];
+
+      console.groupCollapsed(`[PDF.js diagnostics] Page ${page.pageNumber}`);
+      console.log('Text content and font styles:', textContent ?? textResult);
+      if (textContent) console.table(textContent.items.map((item, index) => ({ index, ...(item as object) })));
+      console.log('Marked-content and structure entries:', markedContent);
+      console.log('Page operator list:', operatorList ?? operatorsResult);
+      console.table(operatorRows);
+      console.log('Image operators:', imageOperations);
+      console.log('Image resources and inline image data:', imageResources);
+      console.log('Estimated image placement and background candidates:', imagePlacements);
+      console.log('Resolved page objects (includes image resources):', pageObjects);
+      console.log('Resolved shared objects (often fonts):', sharedObjects);
+      console.log('Vector path, fill, stroke, and pattern operations:', vectorOperations);
+      console.log('Vector and text drawing operations with tracked color state:', vectorOperationsWithState);
+      console.log('Color and graphics-state color operations:', colorOperations);
+      console.log('Annotations:', annotationsResult.status === 'fulfilled' ? annotationsResult.value : annotationsResult);
+      if (textResult.status === 'rejected') console.warn('Could not read PDF.js text content:', textResult.reason);
+      if (operatorsResult.status === 'rejected') console.warn('Could not read PDF.js operator list:', operatorsResult.reason);
+      if (annotationsResult.status === 'rejected') console.warn('Could not read PDF.js annotations:', annotationsResult.reason);
+      console.groupEnd();
+    } catch (error) {
+      console.warn(`[PDF.js diagnostics] Could not inspect page ${page.pageNumber}:`, error);
+    }
+  }
+
   private viewportRectToPdf(viewport: any, x: number, y: number, width: number, height: number): { x: number; y: number; width: number; height: number } {
     const points = [
       viewport.convertToPdfPoint(x, y), viewport.convertToPdfPoint(x + width, y),
@@ -1429,6 +1654,7 @@ export class LayeredEditor implements OnDestroy {
     this.renderTask?.cancel();
     const page = await this.document.getPage(this.pageNumber);
     if (generation !== this.renderGeneration) return;
+    const runtime = await this.getPdfJsRuntime();
     const unitViewport = page.getViewport({ scale: 1, rotation: page.rotate });
     this.pageSize = { width: unitViewport.width, height: unitViewport.height };
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -1450,40 +1676,83 @@ export class LayeredEditor implements OnDestroy {
       if (this.renderTask === task) this.renderTask = undefined;
     }
     if (generation !== this.renderGeneration) return;
+    void this.logPdfJsPageContent(page, runtime, generation);
 
     if (this.editsByPage.has(this.pageNumber)) {
       this.editableRuns = this.editsByPage.get(this.pageNumber) ?? [];
     } else {
       const content = await page.getTextContent();
-      const runtime = await this.getPdfJsRuntime();
+      const fontNames = [...new Set(content.items
+        .map(candidate => (candidate as { fontName?: string }).fontName)
+        .filter((fontName): fontName is string => Boolean(fontName)))];
+      const loadedFontFamilies = new Map(await Promise.all(fontNames.map(async fontName =>
+        [fontName, await this.loadPdfJsFontFace(page, fontName)] as const)));
+      if (generation !== this.renderGeneration) return;
       const sampleContext = canvas.getContext('2d', { willReadFrequently: true });
       this.editableRuns = content.items.flatMap((candidate, index) => {
         const item = candidate as { str?: string; transform?: number[]; width?: number; height?: number; fontName?: string };
         if (typeof item.str !== 'string' || !item.str.trim() || !item.transform || item.transform.length < 6) return [];
         const transform = runtime.Util.transform(unitViewport.transform, item.transform);
-        const fontSize = Math.max(6, Math.hypot(transform[2], transform[3]));
+        // This transform is already in the editor's 1x page coordinate space.
+        // A 6px floor silently inflated legitimate small PDF text (footnotes,
+        // form labels, etc.), so preserve the PDF.js em size and only guard
+        // against invalid/near-zero matrices.
+        const measuredFontSize = Math.hypot(transform[2], transform[3]);
+        const fontSize = Number.isFinite(measuredFontSize) && measuredFontSize > 0.1
+          ? measuredFontSize
+          : Math.max(0.1, item.height ?? 1);
         const height = Math.max(item.height ?? fontSize, fontSize * 0.9);
-        const style = item.fontName ? content.styles[item.fontName] : undefined;
-        const family = style?.fontFamily && !/sans-serif/i.test(style.fontFamily) ? style.fontFamily : 'Arial, sans-serif';
-        let embeddedFont: { bold?: boolean; black?: boolean; italic?: boolean } | undefined;
+        const style = (item.fontName ? content.styles[item.fontName] : undefined) as
+          { fontFamily?: string; ascent?: number; descent?: number } | undefined;
+        let embeddedFont: { bold?: boolean; black?: boolean; italic?: boolean; loadedName?: string; name?: string } | undefined;
         try { embeddedFont = item.fontName ? page.commonObjs.get(item.fontName) : undefined; } catch { /* font flags fall back to the PDF font name */ }
+        // PDF.js can expose its embedded font as a stack such as
+        // "g_d0_f2, sans-serif". Keep the first family: dropping the whole
+        // value when it contains the generic fallback loses the embedded font.
+        const sourceFontName = embeddedFont?.name?.replace(/^[A-Z]{6}\+/, '')
+          || style?.fontFamily
+          || item.fontName;
+        // Internal PDF.js face IDs are usable only when their embedded bytes
+        // were registered. Otherwise require a real resolvable family or use Arial.
+        const family = loadedFontFamilies.get(item.fontName ?? '')
+          ?? this.availablePdfFontFamily(style?.fontFamily)
+          ?? this.availablePdfFontFamily(embeddedFont?.name?.replace(/^[A-Z]{6}\+/, ''))
+          ?? this.availablePdfFontFamily(item.fontName)
+          ?? 'Arial, sans-serif';
+      // The PDF.js font alias (for example g_d0_f2) says nothing about weight.
+      // Prefer the parsed font descriptor; use the human-readable PDF style
+      // only as a fallback when PDF.js did not expose descriptor flags.
+      const runBold = Boolean(embeddedFont?.bold || embeddedFont?.black
+        || /bold|black|heavy|demi|semi/i.test(`${style?.fontFamily ?? ''} ${sourceFontName ?? ''}`));
         const text = item.str.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/g, ' ');
-        const width = Math.max(2, item.width ?? text.length * fontSize * 0.5);
+        // Keep the font PDF.js resolved for this specific PDF text run. A
+        // script-based family override (for example forcing all Devanagari to
+        // Noto Sans) can replace an embedded font and make the toolbar report
+        // a family that was never used by the document.
+        const runFontFamily = family;
+        const metrics = this.measurePdfTextMetrics(runFontFamily, fontSize, runBold ? '700' : '400', style);
+        const width = Math.ceil(Math.max(2, item.width ?? text.length * fontSize * 0.5));
         const color = sampleContext
           ? this.sampleRenderedTextColor(sampleContext, transform[4], transform[5] - height, width, height, this.zoom * dpr)
           : '#111111';
+        const backgroundColor = sampleContext
+          ? this.sampleRenderedBackgroundColor(sampleContext, transform[4], transform[5] - height, width, height, this.zoom * dpr)
+          : '#ffffff';
         const runX = transform[4];
-        const runY = transform[5] - height;
-        const runFontFamily = /[\u0900-\u097f]/.test(text) ? 'Noto Sans Devanagari' : family;
-        const runBold = Boolean(embeddedFont?.bold || embeddedFont?.black || /bold|black|heavy/i.test(item.fontName ?? ''));
-        const runItalic = Boolean(embeddedFont?.italic || /italic|oblique/i.test(item.fontName ?? ''));
+        // PDF.js text transforms give the text baseline. Position the editable
+        // box from the font ascent, matching the rendered glyph baseline.
+        const runY = transform[5] - fontSize * metrics.ascent;
+        const runItalic = Boolean(embeddedFont?.italic || /italic|oblique/i.test(`${style?.fontFamily ?? ''} ${sourceFontName ?? ''}`));
         const run: EditableTextRun = {
           id: `${this.pageNumber}-${index}`, page: this.pageNumber, text, originalText: text,
           x: runX, y: runY, originalX: runX, originalY: runY, width, originalWidth: width,
-          height, originalHeight: height, fontSize, originalFontSize: fontSize,
+          height: Math.max(height, fontSize * metrics.lineHeight), originalHeight: Math.max(height, fontSize * metrics.lineHeight),
+          fontSize, originalFontSize: fontSize,
+          sourceFontName,
+          baselineAscent: metrics.ascent, baselineDescent: metrics.descent, lineHeight: metrics.lineHeight,
           fontFamily: runFontFamily, originalFontFamily: runFontFamily,
           color, originalColor: color,
-          backgroundColor: '#ffffff', originalBackgroundColor: '#ffffff',
+          backgroundColor, originalBackgroundColor: backgroundColor,
           bold: runBold, originalBold: runBold,
           italic: runItalic, originalItalic: runItalic,
           textAlign: 'left', originalTextAlign: 'left',
@@ -1491,17 +1760,154 @@ export class LayeredEditor implements OnDestroy {
         return [run];
       });
       this.applyPdfFontStyles(this.editableRuns);
+      const nativeRuns = this.editableRuns;
+      const whiteBackgroundPage = this.isPredominantlyWhitePage(canvas);
+      let ocrRuns: EditableTextRun[] = [];
+      if (whiteBackgroundPage) {
+        this.status = nativeRuns.length
+          ? `Comparing PDF text with OCR on white page ${this.pageNumber}…`
+          : `No selectable text found on white page ${this.pageNumber}. Running OCR…`;
+        this.changeDetector.detectChanges();
+        ocrRuns = await this.recognizeScannedPage(canvas, sampleContext, this.pageNumber, this.zoom * dpr);
+        if (generation !== this.renderGeneration) return;
+      }
+      const decision = whiteBackgroundPage
+        ? this.reconcilePdfTextAndOcr(nativeRuns, ocrRuns)
+        : { runs: nativeRuns, source: nativeRuns.length ? 'native' as const : 'none' as const, refined: false };
+      this.editableRuns = decision.runs;
+      if (decision.source === 'ocr') this.applyPdfFontStyles(this.editableRuns);
+      this.status = !whiteBackgroundPage && !nativeRuns.length
+        ? `OCR regeneration skipped on non-white page ${this.pageNumber}; the page may contain artwork or a textured scan.`
+        : decision.source === 'native'
+        ? `Using PDF.js text and styling${decision.refined ? '; OCR refined matching text positions' : ''} on page ${this.pageNumber}.`
+        : decision.source === 'ocr'
+          ? `Using OCR text and positions on page ${this.pageNumber}; review recognition before exporting.`
+          : `No readable text found on page ${this.pageNumber}.`;
+      console.info(`[Text source decision] Page ${this.pageNumber}:`, {
+        source: decision.source, refinedPositions: decision.refined,
+        nativeRunCount: nativeRuns.length, ocrRunCount: ocrRuns.length,
+        averageOcrConfidence: ocrRuns.length
+          ? Number((ocrRuns.reduce((sum, run) => sum + (run.ocrConfidence ?? 0), 0) / ocrRuns.length).toFixed(1))
+          : 0,
+      });
       console.groupCollapsed(`[Layered editor] Extracted text layer — page ${this.pageNumber}`);
       console.table(this.editableRuns.map(run => ({
         text: run.text,
         x: Number(run.x.toFixed(2)), y: Number(run.y.toFixed(2)),
-        width: Number(run.width.toFixed(2)), height: Number(run.height.toFixed(2)),
-        fontFamily: run.fontFamily, fontSize: Number(run.fontSize.toFixed(2)),
+        width: Math.ceil(run.width), height: Number(run.height.toFixed(2)),
+        sourceFontName: run.sourceFontName ?? 'unidentified',
+        editorFontFamily: run.fontFamily,
+        fontSizeCssPx: Number(run.fontSize.toFixed(2)),
+        fontSizePt: this.fontSizeInPoints(run),
         bold: run.bold, italic: run.italic, color: run.color,
       })));
       console.groupEnd();
       this.editsByPage.set(this.pageNumber, this.editableRuns.map(run => ({ ...run })));
     }
+  }
+
+  private async recognizeScannedPage(
+    canvas: HTMLCanvasElement,
+    renderedPageContext: CanvasRenderingContext2D | null,
+    pageNumber: number,
+    renderScale: number,
+  ): Promise<EditableTextRun[]> {
+    try {
+      const recognized = await this.ocrService.recognize(canvas, `pdf-page-${pageNumber}`);
+      const scale = Math.max(0.1, renderScale);
+      return recognized.map((item, index) => {
+        // Tesseract boxes describe visible glyphs, which are shorter than the
+        // CSS em box. Compensate so OCR text does not look undersized in edit mode.
+        const fontSize = Math.max(5, (item.height * 1.2) / scale);
+        const x = item.x / scale;
+        const y = item.y / scale;
+        const width = Math.ceil(Math.max(4, item.width / scale));
+        const height = Math.max(fontSize, item.height / scale);
+        const text = item.text;
+        const color = renderedPageContext
+          ? this.sampleRenderedTextColor(
+            renderedPageContext, x, y, width, height, scale,
+          )
+          : '#111111';
+        const backgroundColor = renderedPageContext
+          ? this.sampleRenderedBackgroundColor(renderedPageContext, x, y, width, height, scale)
+          : '#ffffff';
+        const run: EditableTextRun = {
+          id: `ocr-${pageNumber}-${index}`, page: pageNumber, text, originalText: text,
+          x, y, originalX: x, originalY: y, width, originalWidth: width, height, originalHeight: height,
+          fontSize, originalFontSize: fontSize, baselineAscent: 0.8, baselineDescent: 0.2, lineHeight: 1.15,
+          fontFamily: 'Arial, sans-serif', originalFontFamily: 'Arial, sans-serif',
+          color, originalColor: color,
+          backgroundColor, originalBackgroundColor: backgroundColor,
+          bold: false, originalBold: false, italic: false, originalItalic: false,
+          textAlign: 'left', originalTextAlign: 'left',
+          ocrConfidence: item.confidence,
+        };
+        this.resizeRunForText(run);
+        return run;
+      });
+    } catch (error) {
+      console.warn(`[Layered editor] OCR failed on page ${pageNumber}:`, error);
+      return [];
+    }
+  }
+
+  private reconcilePdfTextAndOcr(
+    nativeRuns: EditableTextRun[],
+    ocrRuns: EditableTextRun[],
+  ): { runs: EditableTextRun[]; source: 'native' | 'ocr' | 'none'; refined: boolean } {
+    if (!nativeRuns.length) return { runs: ocrRuns, source: ocrRuns.length ? 'ocr' : 'none', refined: false };
+    if (!ocrRuns.length) return { runs: nativeRuns, source: 'native', refined: false };
+
+    const nativeText = nativeRuns.map(run => run.text).join(' ');
+    const ocrText = ocrRuns.map(run => run.text).join(' ');
+    const normalized = (value: string) => value.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    const nativeNormalized = normalized(nativeText);
+    const ocrNormalized = normalized(ocrText);
+    const averageConfidence = ocrRuns.reduce((sum, run) => sum + (run.ocrConfidence ?? 0), 0) / ocrRuns.length;
+    const nativeUsefulCharacters = (nativeText.match(/[\p{L}\p{N}]/gu) ?? []).length;
+    const ocrUsefulCharacters = (ocrText.match(/[\p{L}\p{N}]/gu) ?? []).length;
+    const suspiciousNativeCharacters = (nativeText.match(/[\uE000-\uF8FF\uFFFD]/g) ?? []).length;
+    const nativeQuality = nativeText.length ? 1 - suspiciousNativeCharacters / nativeText.length : 0;
+    const nativeTextLooksBroken = nativeQuality < 0.65 || nativeUsefulCharacters < 3;
+    const OCR_IS_CLEARLY_BETTER = averageConfidence >= 82
+      && ocrUsefulCharacters >= Math.max(5, nativeUsefulCharacters * 1.5)
+      && nativeTextLooksBroken;
+    if (OCR_IS_CLEARLY_BETTER) return { runs: ocrRuns, source: 'ocr', refined: false };
+
+    // Use OCR geometry only for a high-confidence, near-exact line match.
+    // The PDF.js string, font, weight, size, and sampled color stay authoritative.
+    let refined = false;
+    const usedOcrRuns = new Set<EditableTextRun>();
+    for (const native of nativeRuns) {
+      const sourceText = normalized(native.text);
+      if (sourceText.length < 3) continue;
+      const match = ocrRuns
+        .filter(candidate => !usedOcrRuns.has(candidate) && (candidate.ocrConfidence ?? 0) >= 78)
+        .map(candidate => {
+          const candidateText = normalized(candidate.text);
+          const similarity = sourceText === candidateText ? 1
+            : sourceText.includes(candidateText) || candidateText.includes(sourceText)
+              ? Math.min(sourceText.length, candidateText.length) / Math.max(sourceText.length, candidateText.length)
+              : 0;
+          const distance = Math.hypot(
+            native.x + native.width / 2 - (candidate.x + candidate.width / 2),
+            native.y + native.height / 2 - (candidate.y + candidate.height / 2),
+          );
+          return { candidate, similarity, distance };
+        })
+        .filter(item => item.similarity >= 0.9 && item.distance <= Math.max(18, native.height * 2))
+        .sort((a, b) => b.similarity - a.similarity || a.distance - b.distance)[0];
+      if (!match) continue;
+      usedOcrRuns.add(match.candidate);
+      const geometry = match.candidate;
+      native.x = native.originalX = geometry.x;
+      native.y = native.originalY = geometry.y;
+      native.width = native.originalWidth = geometry.width;
+      native.height = native.originalHeight = geometry.height;
+      refined = true;
+    }
+    return { runs: nativeRuns, source: 'native', refined };
   }
 
   private applyPdfFontStyles(runs: EditableTextRun[]): void {
@@ -1522,11 +1928,21 @@ export class LayeredEditor implements OnDestroy {
         .filter(candidate => candidate.yDistance <= Math.max(run.height, candidate.style.height) * 1.1)
         .sort((a, b) => b.score - a.score)[0];
       if (!match) continue;
+      const pdfBaseline = run.y + run.fontSize * (run.baselineAscent ?? 0.8);
       run.bold = /bold|black|heavy|demi/i.test(match.style.fontWeight);
       run.italic = /italic|oblique/i.test(match.style.fontStyle);
-      if (match.style.fontFamily && !/^(serif|sans-serif|monospace)$/i.test(match.style.fontFamily)) {
+      if (/^(Arial|sans-serif|serif|monospace)(?:,|$)/i.test(run.fontFamily)
+        && match.style.fontFamily && !/^(serif|sans-serif|monospace)$/i.test(match.style.fontFamily)) {
         run.fontFamily = match.style.fontFamily;
       }
+      const metrics = this.measurePdfTextMetrics(run.fontFamily, run.fontSize, run.bold ? '700' : '400');
+      run.baselineAscent = metrics.ascent;
+      run.baselineDescent = metrics.descent;
+      run.lineHeight = metrics.lineHeight;
+      run.y = pdfBaseline - run.fontSize * metrics.ascent;
+      run.height = Math.max(run.height, run.fontSize * metrics.lineHeight);
+      run.originalY = run.y;
+      run.originalHeight = run.height;
       run.originalBold = run.bold;
       run.originalItalic = run.italic;
       run.originalFontFamily = run.fontFamily;
@@ -1535,6 +1951,92 @@ export class LayeredEditor implements OnDestroy {
 
   private normalizeStyleText(value: string): string {
     return value.replace(/[\u0000-\u001f\ufffd\s]/g, '').toLocaleLowerCase();
+  }
+
+  private pdfJsFontFamily(value?: string): string | undefined {
+    if (!value) return undefined;
+    const firstFamily = value.split(',')[0]?.trim().replace(/^(["'])(.*)\1$/, '$2');
+    if (!firstFamily || /^(serif|sans-serif|monospace|cursive|fantasy|system-ui)$/i.test(firstFamily)
+      || /^g_[a-z0-9]+_f\d+$/i.test(firstFamily)) return undefined;
+    return firstFamily;
+  }
+
+  private availablePdfFontFamily(value?: string): string | undefined {
+    const family = this.pdfJsFontFamily(value);
+    if (!family) return undefined;
+    const lower = family.toLowerCase();
+    if (/helvetica|arial/.test(lower)) return 'Arial, sans-serif';
+    if (/times|cambria|georgia/.test(lower)) return 'Times New Roman, Georgia, serif';
+    if (/courier|mono/.test(lower)) return 'Courier New, Courier, monospace';
+    const safeFamily = family.replace(/["\\]/g, '');
+    return window.document.fonts.check(`12px "${safeFamily}"`) ? family : undefined;
+  }
+
+  private loadPdfJsFontFace(page: pdfjsLib.PDFPageProxy, fontName: string): Promise<string | undefined> {
+    let fonts = this.loadedPdfFonts.get(page.commonObjs);
+    if (!fonts) {
+      fonts = new Map();
+      this.loadedPdfFonts.set(page.commonObjs, fonts);
+    }
+    const existing = fonts.get(fontName);
+    if (existing) return existing;
+
+    const loading = (async (): Promise<string | undefined> => {
+      try {
+        const font = page.commonObjs.get(fontName) as {
+          loadedName?: string;
+          name?: string;
+          data?: ArrayBuffer | ArrayBufferView;
+          bold?: boolean;
+          italic?: boolean;
+        } | undefined;
+        if (!font?.loadedName || !font.data || typeof FontFace === 'undefined') return undefined;
+        const fontData = ArrayBuffer.isView(font.data)
+          ? font.data.buffer.slice(font.data.byteOffset, font.data.byteOffset + font.data.byteLength)
+          : font.data;
+        const face = new FontFace(font.loadedName, fontData as ArrayBuffer, {
+          // The embedded subset already contains the PDF's actual glyph
+          // weight/style. Expose it for requested CSS weights without asking
+          // the browser to synthesize another bold/italic variant.
+          weight: '100 900',
+          style: 'normal',
+        });
+        await face.load();
+        window.document.fonts.add(face);
+        const label = (font.name || font.loadedName).replace(/^[A-Z]{6}\+/, '');
+        if (!this.embeddedPdfFonts.some(existing => existing.family === font.loadedName)) {
+          this.embeddedPdfFonts = [...this.embeddedPdfFonts, { family: font.loadedName, label }];
+        }
+        return font.loadedName;
+      } catch (error) {
+        console.debug(`[PDF font] Could not register embedded font ${fontName}; using a resolvable named font or Arial.`, error);
+        return undefined;
+      }
+    })();
+    fonts.set(fontName, loading);
+    return loading;
+  }
+
+  private measurePdfTextMetrics(
+    family: string,
+    fontSize: number,
+    fontWeight: string,
+    style?: { ascent?: number; descent?: number },
+  ): { ascent: number; descent: number; lineHeight: number } {
+    let ascent = Number.isFinite(style?.ascent) ? Math.max(0, style!.ascent!) : 0.8;
+    let descent = Number.isFinite(style?.descent) ? Math.abs(style!.descent!) : 0.2;
+    const canvas = window.document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    if (context) {
+      context.font = `${fontWeight} ${fontSize}px ${family}`;
+      const metrics = context.measureText('Ag');
+      if (metrics.actualBoundingBoxAscent > 0) ascent = metrics.actualBoundingBoxAscent / fontSize;
+      if (metrics.actualBoundingBoxDescent > 0) descent = metrics.actualBoundingBoxDescent / fontSize;
+    }
+    ascent = Math.min(1.5, Math.max(0.5, ascent));
+    descent = Math.min(0.5, Math.max(0.05, descent));
+    const lineHeight = Math.min(2, Math.max(0.9, ascent + descent));
+    return { ascent, descent, lineHeight };
   }
 
   private sampleRenderedTextColor(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, scale: number): string {
@@ -1562,6 +2064,60 @@ export class LayeredEditor implements OnDestroy {
     if (!count) return '#111111';
     const hex = (value: number) => Math.min(255, value * 16).toString(16).padStart(2, '0');
     return `#${hex((mostCommon >> 8) & 15)}${hex((mostCommon >> 4) & 15)}${hex(mostCommon & 15)}`;
+  }
+
+  private isPredominantlyWhitePage(source: HTMLCanvasElement): boolean {
+    if (!source.width || !source.height) return false;
+    const sample = window.document.createElement('canvas');
+    sample.width = 64;
+    sample.height = 64;
+    const context = sample.getContext('2d', { willReadFrequently: true });
+    if (!context) return false;
+    context.drawImage(source, 0, 0, sample.width, sample.height);
+    const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
+    let whitePixels = 0;
+    const total = pixels.length / 4;
+    for (let index = 0; index < pixels.length; index += 4) {
+      const red = pixels[index], green = pixels[index + 1], blue = pixels[index + 2];
+      if (Math.min(red, green, blue) >= 240 && Math.max(red, green, blue) - Math.min(red, green, blue) <= 18) whitePixels++;
+    }
+    return whitePixels / total >= 0.94;
+  }
+
+  private sampleRenderedBackgroundColor(
+    context: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    scale: number,
+  ): string {
+    const canvas = context.canvas;
+    const pad = Math.max(2, Math.round(3 * scale));
+    const left = Math.max(0, Math.floor(x * scale));
+    const top = Math.max(0, Math.floor(y * scale));
+    const right = Math.min(canvas.width, Math.ceil((x + width) * scale));
+    const bottom = Math.min(canvas.height, Math.ceil((y + height) * scale));
+    const outerLeft = Math.max(0, left - pad), outerTop = Math.max(0, top - pad);
+    const outerRight = Math.min(canvas.width, right + pad), outerBottom = Math.min(canvas.height, bottom + pad);
+    const pixels = context.getImageData(outerLeft, outerTop, outerRight - outerLeft, outerBottom - outerTop);
+    const channels: [number[], number[], number[]] = [[], [], []];
+    for (let py = outerTop; py < outerBottom; py++) {
+      for (let px = outerLeft; px < outerRight; px++) {
+        if (px >= left && px < right && py >= top && py < bottom) continue;
+        const offset = ((py - outerTop) * pixels.width + px - outerLeft) * 4;
+        if (pixels.data[offset + 3] < 128) continue;
+        channels[0].push(pixels.data[offset]);
+        channels[1].push(pixels.data[offset + 1]);
+        channels[2].push(pixels.data[offset + 2]);
+      }
+    }
+    if (!channels[0].length) return '#ffffff';
+    const median = (values: number[]) => {
+      values.sort((a, b) => a - b);
+      return values[Math.floor(values.length / 2)];
+    };
+    return `#${channels.map(values => median(values).toString(16).padStart(2, '0')).join('')}`;
   }
 
   private getPdfJsRuntime(): Promise<typeof pdfjsLib> {

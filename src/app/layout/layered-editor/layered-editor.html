@@ -10,6 +10,7 @@
       @if (hasDocument) {
         <button type="button" class="secondary" (click)="toggleTools()"><i class="fa-solid" [class.fa-eye-slash]="toolsVisible" [class.fa-eye]="!toolsVisible" aria-hidden="true"></i>{{ toolsVisible ? 'Hide tools' : 'Show tools' }}</button>
         <button type="button" class="secondary" [class.active-toggle]="textEditing" (click)="toggleTextEditing()"><i class="fa-solid fa-i-cursor" aria-hidden="true"></i>{{ textEditing ? 'Hide edit guides' : 'Show edit guides' }}</button>
+        <button type="button" class="secondary" [class.active-toggle]="backgroundHiddenPages.has(pageNumber)" (click)="togglePageBackground()"><i class="fa-solid" [class.fa-eye]="backgroundHiddenPages.has(pageNumber)" [class.fa-eye-slash]="!backgroundHiddenPages.has(pageNumber)" aria-hidden="true"></i>{{ backgroundHiddenPages.has(pageNumber) ? 'Show background' : 'Hide background' }}</button>
         <div class="page-controls">
           <span>Page <strong>{{ pageNumber }}</strong> / {{ pageCount }}</span>
         </div>
@@ -136,16 +137,20 @@
           <button type="button" class="remove-element" (click)="removeSelectedShape()">Delete</button>
         </div>
       }
-      <div class="page-wrap" [style.width.px]="pageSize.width * zoom" [style.height.px]="pageSize.height * zoom">
+      <div class="page-wrap" [class.background-hidden]="backgroundHiddenPages.has(pageNumber)" [style.width.px]="pageSize.width * zoom" [style.height.px]="pageSize.height * zoom">
         @if (selectedRun; as run) {
           <div class="element-toolbar text-format-toolbar" [style.left.px]="textToolbarLeft(run)" [style.top.px]="textToolbarTop(run)"
             (click)="$event.stopPropagation()" (pointerdown)="$event.stopPropagation()">
             <strong>Text</strong>
             <select class="font-family-picker" aria-label="Font family" title="Choose a font" [ngModel]="run.fontFamily" (ngModelChange)="setRunFontFamily(run, $event)">
               @for (font of editableFonts; track font) { <option [value]="font">{{ font }}</option> }
-              @if (!editableFonts.includes(run.fontFamily)) { <option [value]="run.fontFamily">{{ run.fontFamily }}</option> }
+              @for (font of embeddedPdfFonts; track font.family) { <option [value]="font.family">{{ font.label }}</option> }
+              <optgroup label="Fonts from fonts-metadata.json">
+                @for (font of googleFonts; track font.family) { <option [value]="font.family">{{ font.family }}</option> }
+              </optgroup>
+              @if (!hasFontOption(run.fontFamily)) { <option [value]="run.fontFamily">{{ run.sourceFontName || run.fontFamily }}</option> }
             </select>
-            <label>Size <input type="number" min="5" max="96" [ngModel]="run.fontSize" (ngModelChange)="setRunFontSize(run, $event)" /></label>
+            <label>Size (pt) <input type="number" min="1" max="72" step="0.25" [ngModel]="fontSizeInPoints(run)" (ngModelChange)="setRunFontSizeInPoints(run, $event)" /></label>
             <button type="button" aria-label="Decrease font size" title="Decrease font size" (click)="decreaseRunFontSize(run)">A−</button>
             <button type="button" aria-label="Increase font size" title="Increase font size" (click)="increaseRunFontSize(run)">A+</button>
             <button type="button" [class.active]="run.bold" aria-label="Bold" title="Bold" (click)="toggleRunBold(run)"><strong>B</strong></button>
@@ -154,6 +159,9 @@
             <label class="color-control">Background <input type="color" aria-label="Text background color" [ngModel]="run.backgroundColor" (ngModelChange)="setRunBackgroundColor(run, $event)" /></label>
             <select aria-label="Text alignment" [ngModel]="run.textAlign" (ngModelChange)="setRunAlignment(run, $event)"><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select>
             <button type="button" class="remove-element" (click)="removeRun(run)">Delete</button>
+            <small class="font-source-note" [title]="run.ocrConfidence == null ? 'Font face from PDF.js font metadata; editable face may use the embedded PDF subset.' : 'Scanned text has no original font metadata. Font and size are estimates.'">
+              {{ run.ocrConfidence == null ? 'PDF font: ' + (run.sourceFontName || run.fontFamily) : 'Scanned text · estimated font and size' }}
+            </small>
           </div>
         }
         <canvas #pageCanvas class="pdf-canvas"></canvas>
@@ -181,19 +189,20 @@
         <div class="text-layer" [style.width.px]="pageSize.width" [style.height.px]="pageSize.height" [style.transform]="'scale(' + zoom + ')'">
           @for (run of editableRuns; track run.id) {
             @if (selectedRunId === run.id || hasChanged(run)) {
-              <div class="source-mask" [style.left.px]="run.originalText ? run.originalX : run.x" [style.top.px]="run.originalText ? run.originalY : run.y" [style.width.px]="sourceMaskWidth(run)" [style.height.px]="sourceMaskHeight(run)" [style.transform]="'rotate(' + (run.originalRotation || 0) + 'deg)'" style="transform-origin:center center"></div>
+              <div class="source-mask" [style.left.px]="sourceMaskLeft(run)" [style.top.px]="sourceMaskTop(run)" [style.width.px]="sourceMaskWidth(run)" [style.height.px]="sourceMaskHeight(run)" [style.background-color]="run.backgroundColor || '#ffffff'" [style.transform]="'rotate(' + (run.originalRotation || 0) + 'deg)'" style="transform-origin:center center"></div>
             }
             @if (!run.deleted) {
-            <textarea class="text-run" [class.selected]="selectedRunId === run.id" [class.changed]="hasChanged(run)" [class.edit-mode]="textEditing"
-              rows="1" wrap="off" spellcheck="false" [ngModel]="run.text"
+            <div class="text-run" [class.selected]="selectedRunId === run.id" [class.changed]="hasChanged(run)" [class.edit-mode]="textEditing"
+              contenteditable="true" role="textbox" aria-multiline="false" spellcheck="false" [textContent]="run.text"
               [style.left.px]="run.x" [style.top.px]="run.y" [style.width.px]="run.width" [style.height.px]="textEditorHeight(run)"
               [style.font-size.px]="run.fontSize" [style.font-family]="run.fontFamily"
+              [style.line-height]="run.lineHeight || 1"
               [style.font-weight]="run.bold ? '700' : '400'" [style.font-style]="run.italic ? 'italic' : 'normal'"
               [style.text-align]="run.textAlign" [style.transform]="'rotate(' + (run.rotation || 0) + 'deg)'" style="transform-origin:center center"
               [style.background-color]="selectedRunId === run.id || hasChanged(run) ? run.backgroundColor : 'transparent'"
-              [style.color]="selectedRunId === run.id || hasChanged(run) ? run.color : 'transparent'"
-              (click)="selectRun(run, $event)" (focus)="selectRun(run, $event)" (ngModelChange)="updateRunText(run, $event)" (input)="selectRun(run, $event)"
-              [attr.aria-label]="'Edit text: ' + run.originalText"></textarea>
+              [style.color]="selectedRunId === run.id || hasChanged(run) || backgroundHiddenPages.has(pageNumber) ? run.color : 'transparent'"
+              (click)="selectRun(run, $event)" (focus)="selectRun(run, $event)" (input)="updateRunTextFromElement(run, $event)"
+              [attr.aria-label]="'Edit text: ' + run.originalText"></div>
             }
             @if (selectedRunId === run.id) {
               <button type="button" class="text-move-handle" aria-label="Move text" title="Move text" [style.left.px]="run.x - 20" [style.top.px]="run.y + (run.height - 18) / 2" (pointerdown)="beginTextMove(run, $event)"><i class="fa-solid fa-up-down-left-right"></i></button>

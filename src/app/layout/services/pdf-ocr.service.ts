@@ -8,6 +8,11 @@ interface OcrWord {
   width: number;
   height: number;
   confidence: number;
+  lineKey?: string;
+}
+
+export interface RecognizedOcrLine extends HtmlTextItem {
+  confidence: number;
 }
 
 /**
@@ -48,7 +53,7 @@ export class OcrService {
    * Recognize text from a canvas with image preprocessing.
    * Returns HtmlTextItems with accurate word-level positioning.
    */
-  async recognize(canvas: HTMLCanvasElement, pageId: string): Promise<HtmlTextItem[]> {
+  async recognize(canvas: HTMLCanvasElement, pageId: string): Promise<RecognizedOcrLine[]> {
     if (!this.initialized) {
       await this.initialize();
     }
@@ -59,7 +64,12 @@ export class OcrService {
       const processed = this.preprocess(canvas);
 
       // 2. Run OCR via scheduler
-      const { data } = await this.scheduler.addJob('recognize', processed);
+      const { data } = await this.scheduler.addJob('recognize', processed, {}, { tsv: true });
+
+      // Prefer TSV because it preserves Tesseract's page/block/paragraph/line
+      // hierarchy and exact word boxes. Fall back to the structured word API.
+      const tsvLines = this.linesFromTsv(data.tsv, pageId);
+      if (tsvLines.length) return tsvLines;
 
       // 3. Use word-level bounding boxes for accurate positioning
       const words = this.extractWordBboxes(data, canvas.width, canvas.height);
@@ -70,6 +80,54 @@ export class OcrService {
       console.warn('OCR failed:', error);
       return [];
     }
+  }
+
+  private linesFromTsv(tsv: string | null | undefined, pageId: string): RecognizedOcrLine[] {
+    if (!tsv?.trim()) return [];
+    const rows = tsv.trim().split(/\r?\n/);
+    const header = rows.shift()?.split('\t') ?? [];
+    const column = (name: string) => header.indexOf(name);
+    const index = {
+      level: column('level'), page: column('page_num'), block: column('block_num'),
+      paragraph: column('par_num'), line: column('line_num'), word: column('word_num'),
+      left: column('left'), top: column('top'), width: column('width'), height: column('height'),
+      confidence: column('conf'), text: column('text'),
+    };
+    if (Object.values(index).some(value => value < 0)) return [];
+
+    const groups = new Map<string, Array<OcrWord & { wordNumber: number }>>();
+    for (const row of rows) {
+      const fields = row.split('\t');
+      if (Number(fields[index.level]) !== 5) continue;
+      const text = (fields[index.text] ?? '').replace(/\s+/g, ' ').trim();
+      const confidence = Number(fields[index.confidence]);
+      const x = Number(fields[index.left]), y = Number(fields[index.top]);
+      const width = Number(fields[index.width]), height = Number(fields[index.height]);
+      if (!text || confidence < 30 || ![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) continue;
+      const key = [index.page, index.block, index.paragraph, index.line].map(i => fields[i]).join(':');
+      const words = groups.get(key) ?? [];
+      words.push({ text, x, y, width, height, confidence, wordNumber: Number(fields[index.word]) || words.length + 1 });
+      groups.set(key, words);
+    }
+
+    return [...groups.values()].map((words, lineIndex) => {
+      words.sort((a, b) => a.wordNumber - b.wordNumber || a.x - b.x);
+      const left = Math.min(...words.map(word => word.x));
+      const top = Math.min(...words.map(word => word.y));
+      const right = Math.max(...words.map(word => word.x + word.width));
+      const bottom = Math.max(...words.map(word => word.y + word.height));
+      const text = words.map(word => word.text).join(' ');
+      const size = Math.max(8, Math.round(Math.max(...words.map(word => word.height)) * 0.85));
+      const confidence = words.reduce((sum, word) => sum + word.confidence, 0) / words.length;
+      return {
+        id: `${pageId}-tsv-line-${lineIndex}`, pageId, text,
+        x: left, y: top, width: Math.max(4, right - left), height: Math.max(8, bottom - top),
+        size, fontFamily: 'Arial, Helvetica, sans-serif', fontWeight: '400', fontStyle: 'normal',
+        color: '#111111', backgroundColor: '#ffffff', originalText: text, originalSize: size,
+        originalColor: '#111111', originalFontWeight: '400', originalFontStyle: 'normal', textAlign: 'left' as const,
+        confidence,
+      };
+    });
   }
 
   /**
@@ -109,7 +167,7 @@ export class OcrService {
    * Cluster individual OCR words into logical text lines with accurate
    * bounding boxes, matching the HtmlTextItem format expected by the editor.
    */
-  private clusterWordsIntoLines(words: OcrWord[], pageId: string): HtmlTextItem[] {
+  private clusterWordsIntoLines(words: OcrWord[], pageId: string): RecognizedOcrLine[] {
     if (!words.length) return [];
 
     // Sort by y-center then by x
@@ -180,6 +238,7 @@ export class OcrService {
         originalFontWeight: '400',
         originalFontStyle: 'normal',
         textAlign: 'left' as const,
+        confidence: avgConfidence,
       };
     }).filter((item) => item.text.trim().length > 0);
   }

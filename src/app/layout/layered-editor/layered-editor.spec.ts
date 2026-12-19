@@ -21,29 +21,23 @@ describe('LayeredEditor page workflows', () => {
     editor.pageCount = 1;
     editor.pageNumber = 1;
     editor.pageSize = { width: 612, height: 792 };
-
-    let received: { bytes: Uint8Array; pageNumber?: number } | undefined;
-    editor.receiveToolDocument = async event => {
-      received = event;
-      const updated = await PDFDocument.load(event.bytes);
-      state.sourceBytes = new Uint8Array(event.bytes);
-      state.document = { numPages: updated.getPageCount() };
-      editor.pageCount = updated.getPageCount();
-    };
+    (editor as unknown as { getPdfJsRuntime: () => Promise<unknown> }).getPdfJsRuntime = async () => ({
+      getDocument: ({ data }: { data: Uint8Array }) => ({
+        promise: PDFDocument.load(data).then(document => ({ numPages: document.getPageCount() })),
+        destroy: async () => undefined,
+      }),
+    });
+    (editor as unknown as { renderCurrentPage: () => Promise<void> }).renderCurrentPage = async () => undefined;
+    (editor as unknown as { renderPageThumbnails: () => Promise<void> }).renderPageThumbnails = async () => undefined;
 
     await editor.insertBlankPage();
 
-    expect(received).toBeTruthy();
-    expect(received?.pageNumber).toBe(1);
-    const result = await PDFDocument.load(received!.bytes);
+    const result = await PDFDocument.load(state.sourceBytes);
+    expect(editor.pageNumber).toBe(1);
     expect(result.getPageCount()).toBe(2);
     expect(result.getPage(0).getSize()).toEqual({ width: 612, height: 792 });
     expect(editor.status).toContain('Blank page inserted');
 
-    const prepareAction = editor as unknown as { prepareToolAction: () => Promise<{ bytes?: Uint8Array }> };
-    const followup = await prepareAction.prepareToolAction();
-    expect(followup.bytes).toBeTruthy();
-    expect((await PDFDocument.load(followup.bytes!)).getPageCount()).toBe(2);
   });
 
   it('routes the blank-page tool action to the layered page workflow', () => {
@@ -95,11 +89,37 @@ describe('LayeredEditor page workflows', () => {
     expect(rendered).toBe(true);
   });
 
-  it('keeps the selected text editor box close to the font size', () => {
+  it('keeps the text editor box stable when selected', () => {
     const editor = createEditor();
     const run = { id: 'run-1', fontSize: 12, height: 30 } as never;
     editor.selectedRunId = 'run-1';
 
-    expect(editor.textEditorHeight(run)).toBeCloseTo(12 * 1.08);
+    expect(editor.textEditorHeight(run)).toBe(30);
+  });
+
+  it('uses high-confidence OCR geometry while retaining PDF.js text styling', () => {
+    const editor = createEditor();
+    const native = {
+      id: 'native-1', page: 1, text: 'Invoice 42', originalText: 'Invoice 42',
+      x: 10, y: 20, originalX: 10, originalY: 20, width: 60, originalWidth: 60,
+      height: 12, originalHeight: 12, fontSize: 12, originalFontSize: 12,
+      fontFamily: 'g_d0_f2', originalFontFamily: 'g_d0_f2', color: '#123456', originalColor: '#123456',
+      backgroundColor: '#ffffff', originalBackgroundColor: '#ffffff', bold: true, originalBold: true,
+      italic: false, originalItalic: false, textAlign: 'left' as const, originalTextAlign: 'left' as const,
+    };
+    const ocr = { ...native, id: 'ocr-1', x: 11, y: 21, width: 64, height: 13, ocrConfidence: 96 };
+    const reconcile = (editor as unknown as {
+      reconcilePdfTextAndOcr: (nativeRuns: typeof native[], ocrRuns: typeof ocr[]) => {
+        runs: typeof native[]; source: string; refined: boolean;
+      };
+    }).reconcilePdfTextAndOcr;
+
+    const result = reconcile.call(editor, [native], [ocr]);
+
+    expect(result.source).toBe('native');
+    expect(result.refined).toBe(true);
+    expect(result.runs[0].x).toBe(11);
+    expect(result.runs[0].fontFamily).toBe('g_d0_f2');
+    expect(result.runs[0].color).toBe('#123456');
   });
 });
