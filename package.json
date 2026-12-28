@@ -1,6 +1,6 @@
 {
   "name": "PDF-Master-Studio",
-  "version": "4.0.0",
+  "version": "4.2.0",
   "description": "A desktop PDF management studio built with Angular and Electron",
   "author": "Praveen <praveenpl03>",
   "license": "MIT",
@@ -133,11 +133,11 @@
   },
   "allowScripts": {
     "@parcel/watcher@2.6.0": true,
-    "canvas@3.2.3": true,
     "electron-winstaller@5.4.0": true,
     "esbuild@0.28.1": true,
     "lmdb@3.5.1": true,
-    "msgpackr-extract@3.0.4": true,
-    "tesseract.js@7.0.0": true
+    "tesseract.js@7.0.0": true,
+    "canvas@3.2.5": true,
+    "msgpackr-extract@3.0.7": true
   }
 }
