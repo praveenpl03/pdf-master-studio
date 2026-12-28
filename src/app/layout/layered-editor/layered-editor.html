@@ -105,19 +105,33 @@
   @if (hasDocument && !isLoading) {
     <div class="layered-content" [class.tools-hidden]="!toolsVisible">
       <aside class="page-thumbnails" aria-label="PDF page thumbnails">
-        @for (number of pageNumbers; track number) {
-          <div class="page-thumbnail-card" [class.current]="pageNumber === number">
-            <button type="button" class="page-thumbnail" [attr.aria-label]="'Go to page ' + number"
-              [attr.aria-current]="pageNumber === number ? 'page' : null" (click)="goToPage(number)">
-              <canvas #thumbnailCanvas [attr.data-page-number]="number"></canvas>
-              <span>Page {{ number }}</span>
-            </button>
-            <label class="thumbnail-tool-select" [attr.title]="'Include page ' + number + ' in PDF tool actions'">
-              <input type="checkbox" [checked]="toolSelectedPageNumbers.has(number)" (change)="setToolPageSelected(number, $any($event.target).checked)" />
-              <span>Tools</span>
-            </label>
-          </div>
-        }
+        <div class="thumbnail-list">
+          @for (number of pageNumbers; track number) {
+            <div class="page-thumbnail-card" [class.current]="pageNumber === number">
+              <button type="button" class="page-thumbnail" [attr.aria-label]="'Go to page ' + number"
+                [attr.aria-current]="pageNumber === number ? 'page' : null" (click)="goToPage(number)">
+                <canvas #thumbnailCanvas [attr.data-page-number]="number"></canvas>
+                <span>Page {{ number }}</span>
+              </button>
+              <label class="thumbnail-tool-select" [attr.title]="'Select page ' + number + ' for page actions'">
+                <input type="checkbox" [checked]="toolSelectedPageNumbers.has(number)" (change)="setToolPageSelected(number, $any($event.target).checked)" />
+                <span>Select</span>
+              </label>
+              <div class="page-thumbnail-actions" [attr.aria-label]="'Actions for page ' + number">
+                <button type="button" class="page-action-add" title="Insert blank page after this page" [attr.aria-label]="'Insert blank page after page ' + number" [disabled]="isSaving || isLoading" (click)="insertBlankPage(number); $event.stopPropagation()"><i class="fa-solid fa-file-circle-plus" aria-hidden="true"></i></button>
+                <button type="button" class="page-action-copy" title="Duplicate this page" [attr.aria-label]="'Duplicate page ' + number" [disabled]="isSaving || isLoading" (click)="duplicatePage(number); $event.stopPropagation()"><i class="fa-solid fa-copy" aria-hidden="true"></i></button>
+                <button type="button" class="page-action-rotate" title="Rotate this page right" [attr.aria-label]="'Rotate page ' + number + ' right'" [disabled]="isSaving || isLoading" (click)="rotateLayeredPages(90, [number]); $event.stopPropagation()"><i class="fa-solid fa-rotate-right" aria-hidden="true"></i></button>
+                <button type="button" class="page-action-move" title="Move this page up" [attr.aria-label]="'Move page ' + number + ' up'" [disabled]="isSaving || isLoading || number <= 1" (click)="movePage(number, -1); $event.stopPropagation()"><i class="fa-solid fa-arrow-up" aria-hidden="true"></i></button>
+                <button type="button" class="page-action-move" title="Move this page down" [attr.aria-label]="'Move page ' + number + ' down'" [disabled]="isSaving || isLoading || number >= pageCount" (click)="movePage(number, 1); $event.stopPropagation()"><i class="fa-solid fa-arrow-down" aria-hidden="true"></i></button>
+                <button type="button" class="page-action-delete" title="Delete this page" [attr.aria-label]="'Delete page ' + number" [disabled]="isSaving || isLoading || pageCount <= 1" (click)="deleteSelectedPages([number]); $event.stopPropagation()"><i class="fa-solid fa-trash" aria-hidden="true"></i></button>
+              </div>
+            </div>
+          }
+        </div>
+        <div class="thumbnail-actions" aria-label="Page actions">
+          <button type="button" title="Select all pages" aria-label="Select all pages" [disabled]="isSaving || isLoading || toolSelectedPageNumbers.size === pageCount" (click)="selectAllPages()"><i class="fa-solid fa-check-double" aria-hidden="true"></i></button>
+          <button type="button" title="Clear page selection" aria-label="Clear page selection" [disabled]="isSaving || isLoading || !toolSelectedPageNumbers.size" (click)="clearPageSelection()"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+        </div>
       </aside>
     <section #canvasWorkspace class="workspace canvas-workspace" (click)="closeSelection()" (wheel)="onWorkspaceWheel($event)">
       @if (selectedImage; as image) {
@@ -199,7 +213,7 @@
               [style.line-height]="run.lineHeight || 1"
               [style.font-weight]="run.bold ? '700' : '400'" [style.font-style]="run.italic ? 'italic' : 'normal'"
               [style.text-align]="run.textAlign" [style.transform]="'rotate(' + (run.rotation || 0) + 'deg)'" style="transform-origin:center center"
-              [style.background-color]="selectedRunId === run.id || hasChanged(run) ? run.backgroundColor : 'transparent'"
+              [style.background-color]="run.backgroundColorChanged ? run.backgroundColor : 'transparent'"
               [style.color]="selectedRunId === run.id || hasChanged(run) || backgroundHiddenPages.has(pageNumber) ? run.color : 'transparent'"
               (click)="selectRun(run, $event)" (focus)="selectRun(run, $event)" (input)="updateRunTextFromElement(run, $event)"
               [attr.aria-label]="'Edit text: ' + run.originalText"></div>

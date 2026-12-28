@@ -2,7 +2,8 @@ import { CommonModule } from '@angular/common';
 import { ChangeDetectorRef, Component, ElementRef, HostListener, OnDestroy, QueryList, ViewChild, ViewChildren } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import type * as pdfjsLib from 'pdfjs-dist';
-import { degrees, PDFDocument, rgb } from 'pdf-lib';
+import { degrees, PDFDocument, rgb, type PDFFont } from 'pdf-lib';
+import * as fontkit from '@pdf-lib/fontkit';
 import { getColorSync, getPaletteSync } from 'colorthief';
 import { OcrService } from '../services/pdf-ocr.service';
 import { GoogleFontItem, GoogleFontService } from '../mainscreen/fonts/font-catalog';
@@ -26,6 +27,8 @@ interface EditableTextRun {
   originalFontSize: number;
   /** PDF font descriptor name; fontFamily is the browser face used for rendering. */
   sourceFontName?: string;
+  /** PDF.js common-object ID used to retrieve the original embedded font program for export. */
+  sourcePdfFontId?: string;
   /** Font ascent/descent are ratios of fontSize, retained to keep the PDF baseline aligned. */
   baselineAscent?: number;
   baselineDescent?: number;
@@ -268,7 +271,7 @@ export class LayeredEditor implements OnDestroy {
     void this.toolEngine?.run(action);
   }
 
-  async insertBlankPage(): Promise<void> {
+  async insertBlankPage(afterPage?: number): Promise<void> {
     if (!this.document || !this.sourceBytes?.length || this.isLoading || this.isSaving) return;
     this.error = '';
     this.isSaving = true;
@@ -280,7 +283,7 @@ export class LayeredEditor implements OnDestroy {
     const oldFonts = new Map([...this.fontStylesByPage].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
     try {
       const output = await PDFDocument.load(new Uint8Array(this.sourceBytes));
-      const insertAt = Math.max(0, Math.min(output.getPageCount(), this.pageNumber - 1));
+      const insertAt = Math.max(0, Math.min(output.getPageCount(), afterPage === undefined ? this.pageNumber - 1 : afterPage));
       output.insertPage(insertAt, [this.pageSize.width, this.pageSize.height]);
       const saved = await output.save();
       const bytes = new Uint8Array(saved.length);
@@ -310,7 +313,7 @@ export class LayeredEditor implements OnDestroy {
       this.redoStack.length = 0;
       this.changeDetector.detectChanges();
       await this.renderCurrentPage();
-      await this.renderPageThumbnails();
+      await this.renderPageThumbnails(this.pageNumbers.filter(page => page >= insertAt + 1));
       this.toolEngineOutOfSync = true;
       if (this.document?.numPages === output.getPageCount()) {
         this.addTextRun('');
@@ -534,7 +537,7 @@ export class LayeredEditor implements OnDestroy {
     });
   }
 
-  private async renderPageThumbnails(): Promise<void> {
+  private async renderPageThumbnails(pageNumbers?: readonly number[]): Promise<void> {
     if (!this.document) return;
     const document = this.document;
     await new Promise<void>(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve())));
@@ -542,7 +545,8 @@ export class LayeredEditor implements OnDestroy {
     const jobs = canvases.map(reference => ({
       canvas: reference.nativeElement,
       pageNumber: Number(reference.nativeElement.dataset['pageNumber']),
-    })).filter(job => Number.isInteger(job.pageNumber) && job.pageNumber >= 1 && job.pageNumber <= this.pageCount);
+    })).filter(job => Number.isInteger(job.pageNumber) && job.pageNumber >= 1 && job.pageNumber <= this.pageCount &&
+      (!pageNumbers || pageNumbers.includes(job.pageNumber)));
     let nextJob = 0;
     const renderNext = async (): Promise<void> => {
       while (nextJob < jobs.length) {
@@ -581,6 +585,98 @@ export class LayeredEditor implements OnDestroy {
     const next = new Set(this.toolSelectedPageNumbers);
     selected ? next.add(pageNumber) : next.delete(pageNumber);
     this.toolSelectedPageNumbers = next;
+  }
+
+  selectAllPages(): void {
+    this.toolSelectedPageNumbers = new Set(this.pageNumbers);
+  }
+
+  clearPageSelection(): void {
+    this.toolSelectedPageNumbers = new Set();
+  }
+
+  async moveCurrentPage(direction: -1 | 1): Promise<void> {
+    await this.movePage(this.pageNumber, direction);
+  }
+
+  async movePage(pageNumber: number, direction: -1 | 1): Promise<void> {
+    if (!this.document || this.isSaving || this.isLoading) return;
+    const target = pageNumber + direction;
+    if (target < 1 || target > this.pageCount) return;
+    const order = this.pageNumbers;
+    [order[pageNumber - 1], order[target - 1]] = [order[target - 1], order[pageNumber - 1]];
+    await this.applyPageOrder(order, this.pageNumber, `Moved page ${pageNumber} ${direction < 0 ? 'up' : 'down'}.`);
+  }
+
+  async deleteSelectedPages(pageNumbers?: number[]): Promise<void> {
+    const selected = [...(pageNumbers ?? [...this.toolSelectedPageNumbers])].filter(page => page >= 1 && page <= this.pageCount).sort((a, b) => a - b);
+    if (!this.document || this.isSaving || this.isLoading || !selected.length || selected.length >= this.pageCount) return;
+    if (!window.confirm(`Delete ${selected.length} selected page${selected.length === 1 ? '' : 's'}?`)) return;
+    const removed = new Set(selected);
+    const order = this.pageNumbers.filter(page => !removed.has(page));
+    const nextCurrent = removed.has(this.pageNumber)
+      ? order[Math.min(this.pageNumber - 1, order.length - 1)]
+      : this.pageNumber;
+    await this.applyPageOrder(order, nextCurrent, `Deleted ${selected.length} page${selected.length === 1 ? '' : 's'}.`);
+  }
+
+  private async applyPageOrder(order: number[], currentOldPage: number, resultMessage: string): Promise<void> {
+    if (!this.document || !this.sourceBytes?.length || this.isSaving || !order.length) return;
+    this.saveCurrentPageEdits();
+    const cloneMap = <T>(map: Map<number, T[]>): Map<number, T[]> =>
+      new Map([...map].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
+    const oldRuns = cloneMap(this.editsByPage);
+    const oldImages = cloneMap(this.imagesByPage);
+    const oldShapes = cloneMap(this.shapesByPage);
+    const oldFonts = cloneMap(this.fontStylesByPage);
+    const oldBackgrounds = new Set(this.backgroundHiddenPages);
+    const oldSelection = [...this.toolSelectedPageNumbers];
+    this.isSaving = true;
+    this.error = '';
+    this.status = 'Updating page order…';
+    try {
+      const source = await PDFDocument.load(new Uint8Array(this.sourceBytes));
+      const workingOrder = this.pageNumbers;
+      for (let targetIndex = 0; targetIndex < order.length; targetIndex++) {
+        const currentIndex = workingOrder.indexOf(order[targetIndex]);
+        if (currentIndex === targetIndex) continue;
+        const page = source.getPage(currentIndex);
+        source.removePage(currentIndex);
+        source.insertPage(targetIndex, page);
+        const [movedPage] = workingOrder.splice(currentIndex, 1);
+        workingOrder.splice(targetIndex, 0, movedPage);
+      }
+      while (source.getPageCount() > order.length) source.removePage(source.getPageCount() - 1);
+      const bytes = await source.save({ useObjectStreams: true });
+      const oldToNew = new Map(order.map((oldPage, index) => [oldPage, index + 1]));
+      const newCurrent = oldToNew.get(currentOldPage) ?? 1;
+      const newSelection = oldSelection.flatMap(page => oldToNew.has(page) ? [oldToNew.get(page)!] : []);
+      const changedThumbnails = order.flatMap((oldPage, index) => oldPage === index + 1 ? [] : [index + 1]);
+      await this.receiveToolDocument({
+        bytes: new Uint8Array(bytes), fileName: this.fileName,
+        pageNumber: newCurrent, selectedPageNumbers: newSelection,
+      }, { renderCurrentPage: false, thumbnailPages: changedThumbnails });
+      const restore = <T>(target: Map<number, T[]>, original: Map<number, T[]>): void => {
+        target.clear();
+        for (const [oldPage, values] of original) {
+          const newPage = oldToNew.get(oldPage);
+          if (newPage !== undefined) target.set(newPage, values.map(value => ({ ...value })));
+        }
+      };
+      restore(this.editsByPage, oldRuns);
+      restore(this.imagesByPage, oldImages);
+      restore(this.shapesByPage, oldShapes);
+      restore(this.fontStylesByPage, oldFonts);
+      this.backgroundHiddenPages = new Set([...oldBackgrounds].flatMap(page => oldToNew.has(page) ? [oldToNew.get(page)!] : []));
+      this.editableRuns = this.editsByPage.get(this.pageNumber) ?? [];
+      await this.renderCurrentPage();
+      this.status = resultMessage;
+    } catch (cause) {
+      this.error = cause instanceof Error ? cause.message : 'Could not update the page order.';
+      this.status = '';
+    } finally {
+      this.isSaving = false;
+    }
   }
 
   selectRun(run: EditableTextRun, event: Event): void {
@@ -826,19 +922,21 @@ export class LayeredEditor implements OnDestroy {
   }
 
   sourceMaskWidth(run: EditableTextRun): number {
-    return (run.originalText ? Math.max(run.originalWidth, run.width) : run.width) + 4;
+    // Mask only the original text area. Expanding across the replacement width
+    // can paint over nearby table rules and other page artwork.
+    return run.originalText ? run.originalWidth : run.width;
   }
 
   sourceMaskHeight(run: EditableTextRun): number {
-    return Math.max(run.originalText ? Math.max(run.originalHeight, run.height, run.fontSize * 1.4) : run.height, run.fontSize * 1.15) + 2;
+    return run.originalText ? run.originalHeight : run.height;
   }
 
   sourceMaskLeft(run: EditableTextRun): number {
-    return (run.originalText ? run.originalX : run.x) - 2;
+    return run.originalText ? run.originalX : run.x;
   }
 
   sourceMaskTop(run: EditableTextRun): number {
-    return (run.originalText ? run.originalY : run.y) - 1;
+    return run.originalText ? run.originalY : run.y;
   }
 
   async downloadEditedPdf(): Promise<void> {
@@ -1065,7 +1163,8 @@ export class LayeredEditor implements OnDestroy {
       }
       const bytes = await output.save({ useObjectStreams: true });
       const nextPage = this.pageNumber;
-      await this.receiveToolDocument({ bytes: new Uint8Array(bytes), fileName: this.fileName, pageNumber: nextPage, selectedPageNumbers: selected });
+      await this.receiveToolDocument({ bytes: new Uint8Array(bytes), fileName: this.fileName, pageNumber: nextPage, selectedPageNumbers: selected },
+        { renderCurrentPage: false, thumbnailPages: duplicates.map(page => page.to) });
       const appendClones = <T extends { id: string; page?: number }>(target: Map<number, T[]>, original: Map<number, T[]>): void => {
         for (const { from, to } of duplicates) {
           const values = original.get(from) ?? [];
@@ -1084,10 +1183,19 @@ export class LayeredEditor implements OnDestroy {
     }
   }
 
-  async rotateLayeredPages(amount: number): Promise<void> {
+  async duplicatePage(pageNumber: number): Promise<void> {
+    if (pageNumber < 1 || pageNumber > this.pageCount || this.isSaving || this.isLoading) return;
+    const previousSelection = this.toolSelectedPageNumbers;
+    this.toolSelectedPageNumbers = new Set([pageNumber]);
+    await this.duplicateLayeredSelectedPages();
+    this.toolSelectedPageNumbers = new Set([...previousSelection].filter(page => page <= this.pageCount));
+    this.changeDetector.detectChanges();
+  }
+
+  async rotateLayeredPages(amount: number, pageNumbers?: number[]): Promise<void> {
     if (!this.document || !this.sourceBytes?.length || this.isSaving) return;
     this.saveCurrentPageEdits();
-    const targets = [...this.toolSelectedPageNumbers].filter(page => page >= 1 && page <= this.pageCount);
+    const targets = [...(pageNumbers ?? this.toolSelectedPageNumbers)].filter(page => page >= 1 && page <= this.pageCount);
     if (!targets.length) targets.push(this.pageNumber);
     const saveMap = <T extends object>(map: Map<number, T[]>): Map<number, T[]> => new Map([...map].map(([page, values]) => [page, values.map(value => ({ ...value }))]));
     const savedRuns = saveMap(this.editsByPage), savedImages = saveMap(this.imagesByPage), savedShapes = saveMap(this.shapesByPage), savedFonts = saveMap(this.fontStylesByPage);
@@ -1135,7 +1243,8 @@ export class LayeredEditor implements OnDestroy {
       const bytes = await pdf.save({ useObjectStreams: true });
       const currentPage = this.pageNumber;
       const selected = [...this.toolSelectedPageNumbers];
-      await this.receiveToolDocument({ bytes: new Uint8Array(bytes), fileName: this.fileName, pageNumber: currentPage, selectedPageNumbers: selected });
+      await this.receiveToolDocument({ bytes: new Uint8Array(bytes), fileName: this.fileName, pageNumber: currentPage, selectedPageNumbers: selected },
+        { renderCurrentPage: false, thumbnailPages: targets });
       const restoreMap = <T>(target: Map<number, T[]>, saved: Map<number, T[]>): void => {
         target.clear();
         for (const [page, values] of saved) target.set(page, values);
@@ -1262,7 +1371,10 @@ export class LayeredEditor implements OnDestroy {
     return result;
   }
 
-  async receiveToolDocument(event: { bytes: Uint8Array; fileName: string; pageNumber?: number; selectedPageNumbers?: number[] }): Promise<void> {
+  async receiveToolDocument(
+    event: { bytes: Uint8Array; fileName: string; pageNumber?: number; selectedPageNumbers?: number[] },
+    options: { renderCurrentPage?: boolean; thumbnailPages?: readonly number[] } = {},
+  ): Promise<void> {
     if (!event.bytes.length) return;
     const nextBytes = new Uint8Array(event.bytes);
     const nextPageNumber = event.pageNumber ?? Math.min(this.pageNumber, this.pageCount || 1);
@@ -1293,9 +1405,9 @@ export class LayeredEditor implements OnDestroy {
       this.selectedShapeId = '';
       this.isLoading = false;
       this.changeDetector.detectChanges();
-      await this.renderCurrentPage();
+      if (options.renderCurrentPage !== false) await this.renderCurrentPage();
       this.canvasWorkspace?.nativeElement.scrollTo({ top: 0, left: 0 });
-      await this.renderPageThumbnails();
+      await this.renderPageThumbnails(options.thumbnailPages);
       this.toolEngineOutOfSync = false;
       this.status = 'Tool changes are applied to the layered view.';
     } catch (cause) {
@@ -1371,6 +1483,8 @@ export class LayeredEditor implements OnDestroy {
     // Edit the original PDF pages in place. The previous export rendered every
     // page to PNG, which destroyed selectable text and vector content.
     const output = await PDFDocument.load(new Uint8Array(this.sourceBytes));
+    output.registerFontkit(fontkit);
+    const sourceFonts = new Map<string, PDFFont | null>();
     const pdfPages = output.getPages();
     for (let index = 1; index <= this.pageCount; index++) {
       const sourcePage = await this.document.getPage(index);
@@ -1391,19 +1505,19 @@ export class LayeredEditor implements OnDestroy {
         const mask = this.viewportRectToPdf(viewport,
           run.originalText ? run.originalX : run.x,
           run.originalText ? run.originalY : run.y,
-          Math.max(run.originalWidth, run.width),
-          Math.max(run.originalHeight, run.height, run.fontSize * 1.25));
+          run.originalText ? run.originalWidth : run.width,
+          run.originalText ? run.originalHeight : run.height);
         const maskRotation = degrees(-sourcePage.rotate + (run.originalRotation ?? 0));
-        if (!backgroundHidden) {
-          pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, color: rgb(1, 1, 1), rotate: maskRotation });
+        if (!backgroundHidden && run.originalText) {
+          pdfPage.drawRectangle({ ...mask, color: rgb(1, 1, 1), rotate: maskRotation });
           if (run.backgroundColor.toLowerCase() !== '#ffffff') {
             const background = this.pdfColor(run.backgroundColor);
-            pdfPage.drawRectangle({ x: mask.x - 1, y: mask.y - 1, width: mask.width + 2, height: mask.height + 2, rotate: maskRotation,
+            pdfPage.drawRectangle({ ...mask, rotate: maskRotation,
               ...(background.color ? { color: background.color, opacity: background.opacity } : {}) });
           }
         } else if (run.backgroundColorChanged) {
-          // A hidden page is white by default. Keep only a background the user
-          // explicitly chose for this text run, positioned with the edited text.
+          // Only a background the user explicitly chose is painted for new
+          // text or on a white-page replacement.
           const editedBackgroundBox = this.viewportRectToPdf(viewport, run.x, run.y, run.width,
             Math.max(run.height, run.fontSize * 1.25));
           const background = this.pdfColor(run.backgroundColor);
@@ -1414,8 +1528,60 @@ export class LayeredEditor implements OnDestroy {
         }
         if (run.deleted || !run.text) continue;
 
-        // Rasterize only the changed glyph run. The original PDF page, its
-        // selectable text, vector rules, and tables remain native PDF content.
+        // Prefer the exact embedded PDF font when the user kept its face and
+        // style. This keeps edited text as selectable vector text. Subset fonts
+        // may not contain newly typed glyphs, so retain the visual fallback for
+        // those cases and for explicitly chosen replacement families.
+        const nativeFontKey = run.sourcePdfFontId && run.fontFamily === run.originalFontFamily &&
+          run.bold === run.originalBold && run.italic === run.originalItalic
+          ? `${index}:${run.sourcePdfFontId}` : '';
+        let nativeFont = nativeFontKey ? sourceFonts.get(nativeFontKey) : undefined;
+        if (nativeFontKey && nativeFont === undefined) {
+          try {
+            const sourceFont = sourcePage.commonObjs.get(run.sourcePdfFontId!) as
+              { data?: ArrayBuffer | ArrayBufferView } | undefined;
+            if (sourceFont?.data) {
+              const fontBytes = ArrayBuffer.isView(sourceFont.data)
+                ? new Uint8Array(sourceFont.data.buffer, sourceFont.data.byteOffset, sourceFont.data.byteLength)
+                : new Uint8Array(sourceFont.data);
+              nativeFont = await output.embedFont(fontBytes, { subset: true });
+            } else {
+              nativeFont = null;
+            }
+          } catch (error) {
+            console.debug(`[PDF font] Could not reuse embedded font for edited text ${run.id}; using visual fallback.`, error);
+            nativeFont = null;
+          }
+          sourceFonts.set(nativeFontKey, nativeFont);
+        }
+
+        if (nativeFont) {
+          try {
+            const baselineViewportY = run.y + run.fontSize * (run.baselineAscent ?? 0.8);
+            const [baselinePdfX, baselinePdfY] = viewport.convertToPdfPoint(run.x, baselineViewportY);
+            const fontSizePoints = run.fontSize * 72 / 96;
+            const naturalWidth = nativeFont.widthOfTextAtSize(run.text, fontSizePoints);
+            const alignedX = run.textAlign === 'center'
+              ? baselinePdfX - naturalWidth / 2
+              : run.textAlign === 'right' ? baselinePdfX - naturalWidth : baselinePdfX;
+            const color = this.pdfColor(run.color);
+            pdfPage.drawText(run.text, {
+              x: alignedX,
+              y: baselinePdfY,
+              size: fontSizePoints,
+              font: nativeFont,
+              color: color.color ?? rgb(0, 0, 0),
+              opacity: color.opacity,
+              rotate: degrees(-sourcePage.rotate + (run.rotation ?? 0)),
+            });
+            continue;
+          } catch (error) {
+            console.debug(`[PDF font] Embedded font could not encode edited text ${run.id}; using visual fallback.`, error);
+          }
+        }
+
+        // Rasterize only when the source font cannot represent this edit. The
+        // original PDF page, vector artwork and untouched text remain native.
         const renderScale = 3;
         const textCanvas = window.document.createElement('canvas');
         textCanvas.width = Math.max(1, Math.ceil(run.width * renderScale));
@@ -1804,15 +1970,17 @@ private async renderCurrentPage(): Promise<void> {
         measureContext.font = `${runItalic ? 'italic ' : ''}${runBold ? '700 ' : '400 '}${fontSize}px ${family}`;
       }
       const browserWidth = measureContext?.measureText(text).width ?? 0;
-      const width = Math.ceil(Math.max(24, pdfWidth, browserWidth + 2));
+      // Keep short PDF runs close to their real glyph width. A fixed 24px
+      // floor made tiny labels such as "0.00" visibly too wide at page zoom.
+      const width = Math.ceil(Math.max(1, pdfWidth, browserWidth + 2));
 
       const runX = transform[4];
       const baselineY = transform[5];
-      // PDF.js reports the text baseline. Position the editor box one em above
-      // it; font ascent is used inside the box for glyph drawing, not as the
-      // box's top offset. This removes the size-proportional low drift.
+      // PDF.js reports the text baseline. For small text, use the source font
+      // ascent so the editor box starts where the glyphs start; for larger
+      // text, retain the measured two-pixel adjustment used by the editor.
       const largeFontTopAdjustment = fontSize > 12 ? 2 : 0;
-      const runY = baselineY - fontSize - largeFontTopAdjustment;
+      const runY = baselineY - (fontSize > 12 ? fontSize : ascentPx) - largeFontTopAdjustment;
 
       // Sample using the actual glyph box (top = baseline - ascent), not `height` offset.
       const sampleTop = Math.max(0, runY);
@@ -1839,6 +2007,7 @@ private async renderCurrentPage(): Promise<void> {
         fontSize,
         originalFontSize: fontSize,
         sourceFontName,
+        sourcePdfFontId: item.fontName,
         sourceBold,
         sourceItalic,
         baselineAscent: metrics.ascent,
@@ -2122,7 +2291,8 @@ private async renderCurrentPage(): Promise<void> {
     const family = this.pdfJsFontFamily(value);
     if (!family) return undefined;
     const lower = family.toLowerCase();
-    if (/helvetica|arial/.test(lower)) return 'Arial, sans-serif';
+    if (/helvetica/.test(lower)) return 'Helvetica, Arial, sans-serif';
+    if (/arial/.test(lower)) return 'Arial, sans-serif';
     if (/times|cambria|georgia/.test(lower)) return 'Times New Roman, Georgia, serif';
     if (/courier|mono/.test(lower)) return 'Courier New, Courier, monospace';
     const safeFamily = family.replace(/["\\]/g, '');
