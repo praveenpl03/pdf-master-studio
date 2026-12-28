@@ -192,8 +192,8 @@
               <div class="source-mask" [style.left.px]="sourceMaskLeft(run)" [style.top.px]="sourceMaskTop(run)" [style.width.px]="sourceMaskWidth(run)" [style.height.px]="sourceMaskHeight(run)" [style.background-color]="run.backgroundColor || '#ffffff'" [style.transform]="'rotate(' + (run.originalRotation || 0) + 'deg)'" style="transform-origin:center center"></div>
             }
             @if (!run.deleted) {
-            <div class="text-run" [class.selected]="selectedRunId === run.id" [class.changed]="hasChanged(run)" [class.edit-mode]="textEditing"
-              contenteditable="true" role="textbox" aria-multiline="false" spellcheck="false" [textContent]="run.text"
+            <div class="text-run" [class.selected]="selectedRunId === run.id" [class.changed]="hasChanged(run)" [class.edit-mode]="textEditing" [class.read-only]="run.fontSize > 20"
+              [attr.contenteditable]="run.fontSize > 20 ? 'false' : 'true'" role="textbox" aria-multiline="false" spellcheck="false" [textContent]="run.text"
               [style.left.px]="run.x" [style.top.px]="run.y" [style.width.px]="run.width" [style.height.px]="textEditorHeight(run)"
               [style.font-size.px]="run.fontSize" [style.font-family]="run.fontFamily"
               [style.line-height]="run.lineHeight || 1"

@@ -96,7 +96,8 @@
 .toolbar>app-language-picker{justify-self:end}
 @media(max-width:1220px){.toolbar{grid-template-columns:minmax(0,1fr) 250px}.header-actions{grid-column:1/-1;grid-row:2;justify-content:center}.toolbar>app-language-picker{grid-column:2;grid-row:1;justify-self:end}}
 @media(max-width:760px){.toolbar{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:12px}.header-brand{grid-column:1;grid-row:1}.app-logo{width:50px;height:50px}.toolbar>app-language-picker{grid-column:1;grid-row:3;width:250px;min-width:0;justify-self:end}.header-actions{grid-column:1;grid-row:2;justify-content:flex-start}.header-actions>button{flex:1 1 auto}.header-actions .page-controls,.header-actions .zoom-controls{flex:1 0 auto;justify-content:center}}
-.text-run.selected{outline:none!important;box-shadow:none!important}
+.text-run.selected{border:1px dotted #2563eb!important;outline:1px dotted #2563eb!important;box-shadow:0 0 0 2px #2563eb35!important;z-index:4}
+.text-run.read-only{cursor:default;user-select:none}
 .text-run:not(.changed):not(.selected):hover{border-color:transparent;background:transparent}
 .text-run.edit-mode:not(.changed):not(.selected){border-color:transparent;background:transparent}
 .text-run{cursor:text;caret-color:#2864d8}
