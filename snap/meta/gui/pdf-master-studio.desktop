@@ -1,9 +1,11 @@
+
 [Desktop Entry]
+Version=1.0
+Type=Application
 Name=PDF Master Studio
-Comment=PDF editing and management
+Comment=PDF editing and management desktop application
 Exec=pdf-master-studio
 Icon=${SNAP}/meta/gui/pdf-master.png
 Terminal=false
-Type=Application
 Categories=Office;Utility;
 StartupNotify=true
